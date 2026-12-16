@@ -1,0 +1,14 @@
+[package]
+name = "simple-orderbook-policy"
+version = "0.1.0"
+edition = "2021"
+description = "Process-owned policy shared by on-chain Verify and SSRI handlers"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+name = "simple_orderbook_policy"
+
+[dependencies]
+cid-protocol = { workspace = true }
+cid-intention-filter = { workspace = true }

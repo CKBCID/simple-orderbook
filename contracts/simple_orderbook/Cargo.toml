@@ -1,0 +1,23 @@
+[package]
+name = "simple_orderbook"
+version = "0.1.0"
+edition = "2021"
+description = "CID Process lock + SSRI handlers (scaffolded from cid_process_example)"
+publish = false
+
+[[bin]]
+name = "simple_orderbook"
+path = "src/main.rs"
+
+[dependencies]
+ckb-std = "1.1.0"
+ckb-cinnabar-verifier = { workspace = true }
+cid-protocol = { workspace = true }
+simple-orderbook-policy = { path = "../../crates/simple-orderbook-policy" }
+cid-intention-filter = { workspace = true }
+ckb-ssri-std = { workspace = true }
+serde = { workspace = true }
+serde_molecule = { workspace = true }
+
+[features]
+default = []
