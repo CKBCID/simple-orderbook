@@ -1,0 +1,434 @@
+//! `Process.assemble` in the guest → host finalization → on-chain Verify with
+//! the same guest as the Process **lock**.
+//!
+//! The guest returns a complete molecule transaction sized so that the state
+//! cell pays exactly the miner fee its own length requires. A host then merges
+//! the cell deps / header deps the guest cannot know about, which makes the
+//! transaction longer; `AGENTS.md` allows reducing the recreated Process cell
+//! by **only** that shortfall. Verify re-plans with the fee the transaction
+//! actually pays, so the round trip only closes if assemble, the host rule and
+//! `check_settlement` agree.
+
+use cid_intention_filter::{encode_intention_list, IntentionCell};
+use cid_process_executor::{AssembledTx, ProcessExecutor};
+use cid_protocol::CidArgs;
+use ckb_cinnabar_calculator::{
+    instruction::Instruction,
+    operation::{basic::AddHeaderDepByInputIndex, Operation},
+    re_exports::ckb_types::{
+        packed::{CellOutput, Transaction},
+        prelude::{Builder, Entity, Pack, Unpack},
+    },
+    simulation::{
+        AddFakeAlwaysSuccessCelldep, AddFakeContractCelldep, FakeRpcClient, TransactionSimulator,
+    },
+    skeleton::TransactionSkeleton,
+    CalculatorError, TransactionCalculator,
+};
+use simple_orderbook_policy::{decode_state, fee_from_tx_molecule_len, parse_xudt_amount};
+
+use crate::fixture::{Scenario, BID_AMOUNT, GUEST_CONTRACT, XUDT_CONTRACT};
+
+/// Cycle budget for one simulated transaction.
+const MAX_CYCLES: u64 = 100_000_000;
+
+/// `ProcessError` codes from `contracts/simple_orderbook/src/main.rs`.
+const ERROR_READ_FAILED: i8 = 20;
+const ERROR_PROCESS_PAIR_INVALID: i8 = 30;
+const ERROR_BENEFICIARY_AMOUNT_MISMATCH: i8 = 33;
+const ERROR_CAPACITY_INSUFFICIENT: i8 = 37;
+
+/// Drive `Process.new_context` → `Process.handle` → `Process.assemble` in the
+/// offline SSRI executor. `None` means the guest skipped the round.
+fn assemble(scenario: &Scenario, feed: &[IntentionCell]) -> Option<AssembledTx> {
+    let executor = ProcessExecutor::new(scenario.guest.clone());
+    let plan = executor.get_batch_plan().expect("Process.batch");
+    assert!(
+        feed.len() as u32 <= plan.max_intentions,
+        "feed exceeds Process max_intentions"
+    );
+    let mut context = executor.new_context().expect("Process.new_context");
+    for chunk in feed.chunks(plan.handle_size as usize) {
+        let encoded = encode_intention_list(chunk).expect("encode intention list");
+        context = executor
+            .handle_argv(&context, &encoded)
+            .expect("Process.handle");
+    }
+    executor
+        .assemble(&context, scenario.mock_host())
+        .expect("Process.assemble")
+}
+
+/// Rebuild a skeleton from the assembled transaction, resolving every input
+/// against the fixture cells (the guest only returns out points).
+fn skeleton_from(scenario: &Scenario, assembled: &AssembledTx) -> TransactionSkeleton {
+    let tx = Transaction::from_slice(assembled.as_molecule_bytes()).expect("parse assembled tx");
+    let mut skeleton = TransactionSkeleton::from_packed_transaction(&tx);
+    for input in skeleton.inputs.iter_mut() {
+        let out_point = input.input.previous_output();
+        let cell = scenario
+            .cell_by_out_point(&out_point)
+            .unwrap_or_else(|| panic!("assembled input is not a fixture cell: {out_point:?}"));
+        input.output = cell.clone();
+        input.with_data = true;
+    }
+    skeleton
+}
+
+/// Host side: merge the cell deps the guest cannot know about (Process code,
+/// always-success, xUDT) plus the header deps that carry confirmation heights.
+fn attach_deps(scenario: &Scenario, rpc: &FakeRpcClient, skeleton: &mut TransactionSkeleton) {
+    let mut operations: Vec<Box<dyn Operation<FakeRpcClient>>> = vec![
+        Box::new(AddFakeContractCelldep {
+            name: GUEST_CONTRACT.to_string(),
+            contract_data: scenario.guest.clone(),
+            type_id_args: None,
+        }),
+        Box::new(AddFakeAlwaysSuccessCelldep {}),
+        Box::new(AddFakeContractCelldep {
+            name: XUDT_CONTRACT.to_string(),
+            contract_data: scenario.xudt.clone(),
+            type_id_args: None,
+        }),
+    ];
+    let intention_inputs: Vec<usize> = skeleton
+        .inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, input)| scenario.is_intention(&input.input.previous_output()))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        intention_inputs.len(),
+        2,
+        "settlement spends both Intentions"
+    );
+    operations.extend(intention_inputs.into_iter().map(|input_index| {
+        Box::new(AddHeaderDepByInputIndex { input_index }) as Box<dyn Operation<FakeRpcClient>>
+    }));
+    TransactionCalculator::default()
+        .instruction(Instruction::new(operations))
+        .apply_skeleton(rpc, skeleton)
+        .expect("attach cell deps and header deps");
+}
+
+/// Host side: top the recreated Process cell up to the miner fee the
+/// **final** transaction size requires, by exactly the shortfall against what
+/// the guest already charged. Capacity is fixed-width, so the transaction
+/// length does not change and repeating this is a no-op.
+///
+/// Returns the shortfall that was applied.
+fn top_up_state_fee(skeleton: &mut TransactionSkeleton) -> u64 {
+    let tx = skeleton.clone().into_transaction_view().data();
+    let required = fee_from_tx_molecule_len(tx.as_slice().len() as u64);
+    let total_in = total_capacity(skeleton.inputs.iter().map(|input| &input.output.output));
+    let total_out = total_capacity(skeleton.outputs.iter().map(|output| &output.output));
+    let paid = total_in
+        .checked_sub(total_out)
+        .expect("outputs must not exceed inputs");
+    let shortfall = required.saturating_sub(paid);
+    if shortfall > 0 {
+        let state_out = capacity(&skeleton.outputs[0].output);
+        skeleton.outputs[0].output = skeleton.outputs[0]
+            .output
+            .clone()
+            .as_builder()
+            .capacity(
+                state_out
+                    .checked_sub(shortfall)
+                    .expect("state recreate stays funded"),
+            )
+            .build();
+    }
+    shortfall
+}
+
+fn verify(rpc: &FakeRpcClient, skeleton: TransactionSkeleton) -> Result<u64, CalculatorError> {
+    TransactionSimulator::default()
+        .skeleton(skeleton)
+        .link_cell_to_header(rpc.get_outpoint_to_headers())
+        .verify(rpc, vec![], MAX_CYCLES)
+}
+
+fn exit(err: CalculatorError) -> i8 {
+    err.script_exit_code()
+        .unwrap_or_else(|| panic!("expected a script exit code, got {err:?}"))
+}
+
+fn capacity(output: &CellOutput) -> u64 {
+    output.capacity().unpack()
+}
+
+fn total_capacity<'a>(outputs: impl Iterator<Item = &'a CellOutput>) -> u64 {
+    outputs.map(capacity).sum()
+}
+
+fn xudt_total<'a>(
+    cells: impl Iterator<Item = (&'a CellOutput, &'a Vec<u8>)>,
+    xudt_type: &ckb_cinnabar_calculator::re_exports::ckb_types::packed::Script,
+) -> u128 {
+    cells
+        .filter(|(output, _)| {
+            output
+                .type_()
+                .to_opt()
+                .is_some_and(|typ| typ.as_slice() == xudt_type.as_slice())
+        })
+        .map(|(_, data)| parse_xudt_amount(data).expect("xUDT amount"))
+        .sum()
+}
+
+/// Assemble in the guest, then apply the host finalization the contract
+/// documents: merge deps and top the state recreate up to the final fee.
+fn finalized(scenario: &Scenario) -> (FakeRpcClient, TransactionSkeleton) {
+    let rpc = scenario.seed_rpc();
+    let assembled = assemble(scenario, &scenario.feed()).expect("assemble must settle");
+    let mut skeleton = skeleton_from(scenario, &assembled);
+    attach_deps(scenario, &rpc, &mut skeleton);
+    top_up_state_fee(&mut skeleton);
+    (rpc, skeleton)
+}
+
+#[test]
+fn assembled_settlement_verifies_on_chain() {
+    let scenario = Scenario::build();
+    let assembled = assemble(&scenario, &scenario.feed()).expect("assemble must settle");
+
+    // State cell + both Intentions in; recreate + xUDT payment + CKB payment +
+    // xUDT fee cell out. One empty witness per input, no cell deps.
+    assert_eq!(assembled.inputs.len(), 3);
+    assert_eq!(assembled.outputs.len(), 4);
+    assert_eq!(assembled.outputs_data.len(), 4);
+    assert_eq!(assembled.witnesses.len(), 3);
+    assert!(
+        assembled.cell_deps.is_empty(),
+        "guest leaves deps to the host"
+    );
+
+    let rpc = scenario.seed_rpc();
+    let mut skeleton = skeleton_from(&scenario, &assembled);
+
+    // State cell first, then the fed Intentions in feed order.
+    assert_eq!(
+        skeleton.inputs[0].input.previous_output().as_slice(),
+        scenario.state_out_point.as_slice(),
+        "state cell is spent first"
+    );
+
+    // Feed order is the transaction input order (grill 3.7 / 3.8), and every
+    // spent Intention carries this Process's CID identity.
+    assert_eq!(
+        skeleton.inputs[1].input.previous_output().as_slice(),
+        scenario.ask.out_point.as_slice()
+    );
+    assert_eq!(
+        skeleton.inputs[2].input.previous_output().as_slice(),
+        scenario.bid.out_point.as_slice()
+    );
+    for (input, expected_args) in [
+        (&skeleton.inputs[1], &scenario.ask.lock_args),
+        (&skeleton.inputs[2], &scenario.bid.lock_args),
+    ] {
+        let args = input.output.output.lock().args().raw_data();
+        assert_eq!(args.as_ref(), expected_args.as_slice());
+        let cid = CidArgs::decode(&args).expect("intention cid args");
+        assert_eq!(cid.process_type_hash, scenario.process_type_hash);
+    }
+
+    // Recreate keeps lock, TYPE_ID and state data byte-for-byte.
+    let recreate = &skeleton.outputs[0];
+    assert_eq!(
+        recreate.output.lock().as_slice(),
+        scenario.process_lock.as_slice()
+    );
+    assert_eq!(
+        recreate
+            .output
+            .type_()
+            .to_opt()
+            .expect("recreate keeps TYPE_ID")
+            .as_slice(),
+        scenario.process_type.as_slice()
+    );
+    assert_eq!(recreate.data, scenario.state_cell.data);
+    let state = decode_state(&recreate.data).expect("decode state cell data");
+    assert_eq!(
+        state.pairs.first().map(|pair| pair.quote),
+        Some(scenario.xudt_type_hash),
+        "the configured pair quotes the live xUDT type script"
+    );
+
+    // The real xUDT type script checks amount conservation on chain.
+    let xudt_in = xudt_total(
+        skeleton
+            .inputs
+            .iter()
+            .map(|input| (&input.output.output, &input.output.data)),
+        &scenario.xudt_type,
+    );
+    let xudt_out = xudt_total(
+        skeleton
+            .outputs
+            .iter()
+            .map(|output| (&output.output, &output.data)),
+        &scenario.xudt_type,
+    );
+    assert_eq!(xudt_in, BID_AMOUNT);
+    assert_eq!(xudt_out, xudt_in, "settlement conserves xUDT");
+
+    // The guest reached its own miner-fee fixed point.
+    let paid = total_capacity(skeleton.inputs.iter().map(|input| &input.output.output))
+        - total_capacity(skeleton.outputs.iter().map(|output| &output.output));
+    assert_eq!(
+        paid,
+        fee_from_tx_molecule_len(assembled.as_molecule_bytes().len() as u64),
+        "assemble must charge exactly the fee its own transaction length requires"
+    );
+
+    attach_deps(&scenario, &rpc, &mut skeleton);
+    let shortfall = top_up_state_fee(&mut skeleton);
+    assert!(shortfall > 0, "merged deps must raise the required fee");
+
+    let cycles = verify(&rpc, skeleton).expect("canonical settlement must verify");
+    println!("[e2e] verify consumed {cycles} cycles");
+}
+
+#[test]
+fn host_fee_top_up_is_idempotent() {
+    let scenario = Scenario::build();
+    let rpc = scenario.seed_rpc();
+    let assembled = assemble(&scenario, &scenario.feed()).expect("assemble must settle");
+    let mut skeleton = skeleton_from(&scenario, &assembled);
+    attach_deps(&scenario, &rpc, &mut skeleton);
+
+    let first = top_up_state_fee(&mut skeleton);
+    assert!(first > 0);
+    let after_first = capacity(&skeleton.outputs[0].output);
+
+    let second = top_up_state_fee(&mut skeleton);
+    assert_eq!(
+        second, 0,
+        "repeating the check must not touch capacity again"
+    );
+    assert_eq!(capacity(&skeleton.outputs[0].output), after_first);
+
+    verify(&rpc, skeleton).expect("topped-up settlement must verify");
+}
+
+#[test]
+fn verify_rejects_merged_deps_without_fee_top_up() {
+    // The guest sizes the state recreate for the transaction it returns. A host
+    // that merges cell deps / header deps and submits without topping the fee
+    // up sends an underpaid transaction — this is what makes the host rule in
+    // `AGENTS.md` load-bearing rather than cosmetic.
+    let scenario = Scenario::build();
+    let rpc = scenario.seed_rpc();
+    let assembled = assemble(&scenario, &scenario.feed()).expect("assemble must settle");
+    let mut skeleton = skeleton_from(&scenario, &assembled);
+    attach_deps(&scenario, &rpc, &mut skeleton);
+
+    let err = verify(&rpc, skeleton).expect_err("merged deps must be paid for");
+    assert_eq!(exit(err), ERROR_CAPACITY_INSUFFICIENT);
+}
+
+#[test]
+fn verify_rejects_rewritten_state_data() {
+    let scenario = Scenario::build();
+    let (rpc, mut skeleton) = finalized(&scenario);
+    skeleton.outputs[0].data[0] ^= 0x01;
+    let err = verify(&rpc, skeleton).expect_err("state data must not change on recreate");
+    assert_eq!(exit(err), ERROR_PROCESS_PAIR_INVALID);
+}
+
+#[test]
+fn verify_rejects_swapped_payment_lock() {
+    let scenario = Scenario::build();
+    let (rpc, mut skeleton) = finalized(&scenario);
+    // First output after the recreate without a type script is the CKB payment.
+    let payment = (1..skeleton.outputs.len())
+        .find(|&index| skeleton.outputs[index].output.type_().to_opt().is_none())
+        .expect("a CKB payment output");
+    let output = &skeleton.outputs[payment];
+    let lock = output
+        .output
+        .lock()
+        .as_builder()
+        .args([0xEEu8].to_vec().pack())
+        .build();
+    skeleton.outputs[payment].output = output.output.clone().as_builder().lock(lock).build();
+
+    let err = verify(&rpc, skeleton).expect_err("payment destination must match the plan");
+    assert_eq!(exit(err), ERROR_BENEFICIARY_AMOUNT_MISMATCH);
+}
+
+#[test]
+fn verify_rejects_state_recreate_above_plan() {
+    let scenario = Scenario::build();
+    let (rpc, mut skeleton) = finalized(&scenario);
+    // Keeping one extra shannon in the state cell underpays the miner fee the
+    // final transaction size requires.
+    let state_out = capacity(&skeleton.outputs[0].output);
+    skeleton.outputs[0].output = skeleton.outputs[0]
+        .output
+        .clone()
+        .as_builder()
+        .capacity(state_out + 1)
+        .build();
+
+    let err = verify(&rpc, skeleton).expect_err("state recreate must not exceed the plan");
+    assert_eq!(exit(err), ERROR_CAPACITY_INSUFFICIENT);
+}
+
+#[test]
+fn verify_rejects_state_capacity_traded_against_another_output() {
+    let scenario = Scenario::build();
+    let (rpc, mut skeleton) = finalized(&scenario);
+    // Shaving one shannon off the state recreate and one off the xUDT fee cell
+    // keeps the paid fee valid, but the recreate no longer matches the plan.
+    let fee_index = skeleton.outputs.len() - 1;
+    assert!(
+        skeleton.outputs[fee_index]
+            .output
+            .type_()
+            .to_opt()
+            .is_some_and(|typ| typ.as_slice() == scenario.xudt_type.as_slice()),
+        "last output is the xUDT fee cell"
+    );
+    let state_out = capacity(&skeleton.outputs[0].output);
+    skeleton.outputs[0].output = skeleton.outputs[0]
+        .output
+        .clone()
+        .as_builder()
+        .capacity(state_out - 1)
+        .build();
+    let fee_out = capacity(&skeleton.outputs[fee_index].output);
+    skeleton.outputs[fee_index].output = skeleton.outputs[fee_index]
+        .output
+        .clone()
+        .as_builder()
+        .capacity(fee_out - 1)
+        .build();
+
+    let err = verify(&rpc, skeleton).expect_err("state recreate must match the canonical plan");
+    assert_eq!(exit(err), ERROR_CAPACITY_INSUFFICIENT);
+}
+
+#[test]
+fn verify_requires_confirmation_height_header() {
+    let scenario = Scenario::build();
+    let (rpc, mut skeleton) = finalized(&scenario);
+    skeleton.headerdeps.clear();
+
+    let err = verify(&rpc, skeleton).expect_err("first orders need their confirming header");
+    assert_eq!(exit(err), ERROR_READ_FAILED);
+}
+
+#[test]
+fn assemble_skips_round_without_counterparty() {
+    let scenario = Scenario::build();
+    let feed = vec![scenario.ask.wire()];
+    assert!(
+        assemble(&scenario, &feed).is_none(),
+        "a single Intention has nothing to settle against"
+    );
+}

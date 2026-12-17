@@ -19,7 +19,9 @@ This tree was scaffolded by `cid process new` from the generic example Process i
 | `contracts/simple_orderbook/src/host.rs` | SSRI host-query SDK (`find_cell_by_out_point`, tip helpers, …) |
 | `contracts/simple_orderbook/src/deposit.rs` | Re-export of Process deposit minimum |
 | `crates/simple-orderbook-policy/` | Process-owned policy shared by handle / assemble / Verify |
-| `Cargo.toml` | Workspace; pins `cid-protocol` + `cid-intention-filter` from the dispatcher git rev |
+| `tests/` | Guest-level `assemble` → Verify e2e (offline SSRI executor + CKB-VM simulator) |
+| `tests/binaries/xudt` | Official xUDT RISC-V binary used as the type script in those tests |
+| `Cargo.toml` | Workspace; pins `cid-protocol` / `cid-intention-filter` / `cid-process-executor` from the dispatcher git rev |
 
 Workspace `default-members` is host-only (`simple-orderbook-policy`) so plain
 `cargo test` does not try to link the RISC-V contract on the host.
@@ -193,10 +195,32 @@ make -C contracts/simple_orderbook build
 
 # Host policy unit tests (no contract link)
 cargo test -p simple-orderbook-policy
+
+# Guest-level end-to-end: Process.handle/assemble in the offline SSRI executor,
+# then the returned transaction verified in a native CKB-VM with this contract
+# as the Process lock (needs the RISC-V binary above)
+cargo test -p simple-orderbook-tests
 ```
 
-Full FakeRpc / SSRI round-trips live in the dispatcher monorepo (`tests/src/process_example.rs`)
-and are not copied here. Wire integration tests when you have a local executor + fixtures.
+`tests/` is **not** a default member, so plain `cargo test` stays host-only; it
+fails with a clear message when `build/release/simple_orderbook` is missing.
+
+What the e2e suite pins down:
+
+- `Process.handle` + `Process.assemble` run as the real guest and return the
+  canonical settlement (state cell first, then payments, residuals, fee cells).
+- The host rule from **Process SSRI interface → `Process.assemble`** is
+  load-bearing: merging cell deps / header deps lengthens the transaction, and
+  the recreated Process cell must be reduced by exactly that fee shortfall.
+  Verify re-plans with the fee the transaction actually pays, so a host that
+  merges deps without the top-up is rejected (`CapacityInsufficient`).
+- Verify rejects rewritten state data (`ProcessPairInvalid`), a swapped payment
+  destination (`BeneficiaryAmountMismatch`), a state recreate that is not the
+  canonical plan (`CapacityInsufficient`) and a missing confirmation-height
+  header dep (`ReadFailed`).
+- xUDT amounts conserve under the **real** xUDT type script; the Intention lock
+  code is always-success, because the CID lock itself is covered by the
+  dispatcher test suite (`tests/src/process_example.rs`).
 
 ## Customization checklist
 
