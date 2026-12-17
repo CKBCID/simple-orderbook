@@ -38,6 +38,16 @@ pub struct OpenOrder {
     pub confirmation_block_number: u64,
     /// Feed order within this round (lower = earlier fed).
     pub feed_seq: u32,
+    /// Full CID Intention lock args (identity + residual rebuild template).
+    pub lock_args: Vec<u8>,
+    /// User lock from CID entry (payment destination).
+    pub user_lock: cid_protocol::Script,
+    /// Live cell capacity (shannons).
+    pub capacity: u64,
+    /// Packed type script bytes when the Intention locks xUDT; None for CKB.
+    pub type_script: Option<Vec<u8>>,
+    /// Occupied capacity estimate for the live Intention cell.
+    pub occupied_capacity: u64,
 }
 
 impl OpenOrder {
@@ -329,6 +339,15 @@ mod tests {
             amount_min: amt,
             confirmation_block_number: time,
             feed_seq: feed,
+            lock_args: alloc::vec![],
+            user_lock: cid_protocol::Script {
+                code_hash: [0u8; 32],
+                hash_type: 1,
+                args: alloc::vec![],
+            },
+            capacity: 0,
+            type_script: None,
+            occupied_capacity: 0,
         }
     }
 
