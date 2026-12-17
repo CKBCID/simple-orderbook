@@ -55,15 +55,15 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "cid-intention-filter"
 version = "0.1.0"
-source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=f396cb9d77fcf38aa05bca0bf96ea9bd6ce61b2c#f396cb9d77fcf38aa05bca0bf96ea9bd6ce61b2c"
 dependencies = [
  "cid-protocol",
+ "serde",
+ "serde_molecule",
 ]
 
 [[package]]
 name = "cid-protocol"
 version = "0.1.0"
-source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=f396cb9d77fcf38aa05bca0bf96ea9bd6ce61b2c#f396cb9d77fcf38aa05bca0bf96ea9bd6ce61b2c"
 dependencies = [
  "serde",
  "serde_molecule",
@@ -298,6 +298,8 @@ version = "0.1.0"
 dependencies = [
  "cid-intention-filter",
  "cid-protocol",
+ "serde",
+ "serde_molecule",
 ]
 
 [[package]]

@@ -6,7 +6,7 @@ use crate::classify::{
 use crate::host::{self, HostCell};
 use crate::ProcessError;
 use alloc::vec::Vec;
-use cid_intention_filter::{read_capped_from, FILTER_ACCEPTED, FILTER_STDIN_MAX};
+use cid_intention_filter::{read_capped_from, FILTER_ACCEPTED, HANDLE_STDIN_MAX};
 use simple_orderbook_policy::{fee_from_tx_molecule_len, ProcessLockArgs};
 use cid_protocol::{CidArgs, TYPE_ID_CODE_HASH};
 use ckb_cinnabar_verifier::ssri::{SsriArgs, SsriSource};
@@ -53,6 +53,7 @@ pub struct IntentionCell {
     pub out_point: Vec<u8>,
     pub output: Vec<u8>,
     pub data: Vec<u8>,
+    pub confirmation_block_number: u64,
 }
 
 /// `Process.handle` stdin — serde_molecule table.
@@ -93,8 +94,20 @@ pub fn init_state_handler(
     _src: &SsriSource,
     _args: SsriArgs,
 ) -> core::result::Result<Vec<u8>, ProcessError> {
-    let _instance_salt = read_stdin()?;
-    Ok(Vec::new())
+    let _instance_salt = read_stdin().unwrap_or_default();
+    // Default: ~5 min timeout (25 blocks), empty fee lock, no pairs, 3‰ fee.
+    // Deploy tooling should replace pairs / fee lock before going live.
+    let state = simple_orderbook_policy::OrderbookState {
+        timeout_blocks: 25,
+        xudt_fee_lock: cid_protocol::Script {
+            code_hash: [0u8; 32],
+            hash_type: 1,
+            args: Vec::new(),
+        },
+        pairs: Vec::new(),
+        fee_rate_permille: simple_orderbook_policy::FEE_RATE_DEFAULT_PERMILLE,
+    };
+    simple_orderbook_policy::encode_state(&state).map_err(|_| ProcessError::ReadFailed)
 }
 
 /// SSRI handler for `Process.new_context`.
@@ -126,24 +139,18 @@ pub fn batch_handler(
     serde_molecule::to_vec(&plan, false).map_err(|_| ProcessError::ReadFailed)
 }
 
-/// SSRI handler for `Process.handle` (replaces `Process.filter`).
+/// SSRI handler for `Process.handle`.
 ///
-/// Stdin: serde_molecule `HandleRequest` (`context` + Intention array).
-/// Stdout: updated context as raw bytes.
-///
-/// Classifies each Intention for Process business compliance, appends accepted
-/// cells to the round context, and leaves rejected ones out. Sequencer does not
-/// interpret the selection — assemble decides what to spend. Empty stdin is an
-/// error; an empty intention list still encodes as a non-empty molecule table.
+/// Grill: argv[1] = context bytes (hex), argv[2] = Intention list (hex).
+/// Falls back to legacy stdin `HandleRequest` when argv slots are absent.
+/// Stdout: updated opaque context bytes.
 pub fn handle_handler(
     _src: &SsriSource,
-    _args: SsriArgs,
+    args: SsriArgs,
 ) -> core::result::Result<Vec<u8>, ProcessError> {
-    let raw = read_stdin_capped(FILTER_STDIN_MAX)?;
-    let req: HandleRequest =
-        serde_molecule::from_slice(&raw, false).map_err(|_| ProcessError::ReadFailed)?;
-    let mut ctx = decode_context(&req.context)?;
-    for cell in &req.intentions {
+    let (context_bytes, intentions) = read_handle_args(args)?;
+    let mut ctx = decode_context(&context_bytes)?;
+    for cell in &intentions {
         if classify_packed_intention(&cell.output, &cell.data) == FILTER_ACCEPTED {
             if (ctx.selected.len() as u32) >= MAX_INTENTIONS {
                 break;
@@ -405,8 +412,35 @@ fn occupied_capacity_shannons(output: &CellOutput, data_len: usize) -> u64 {
     bytes as u64 * SHANNONS_PER_BYTE
 }
 
+fn read_handle_args(args: SsriArgs) -> Result<(Vec<u8>, Vec<IntentionCell>), ProcessError> {
+    let args = args.with_offset(1);
+    if args.len() >= 2 {
+        let context = args
+            .as_bytes(0)
+            .map_err(|_| ProcessError::ReadFailed)?
+            .to_vec();
+        let intentions_raw = args
+            .as_bytes(1)
+            .map_err(|_| ProcessError::ReadFailed)?
+            .to_vec();
+        #[derive(Deserialize)]
+        struct IntentionList {
+            #[serde(with = "serde_molecule::dynvec_serde")]
+            intentions: Vec<IntentionCell>,
+        }
+        let list: IntentionList = serde_molecule::from_slice(&intentions_raw, false)
+            .map_err(|_| ProcessError::ReadFailed)?;
+        return Ok((context, list.intentions));
+    }
+    // Legacy stdin HandleRequest
+    let raw = read_stdin_capped(HANDLE_STDIN_MAX)?;
+    let req: HandleRequest =
+        serde_molecule::from_slice(&raw, false).map_err(|_| ProcessError::ReadFailed)?;
+    Ok((req.context, req.intentions))
+}
+
 fn read_stdin() -> Result<Vec<u8>, ProcessError> {
-    read_stdin_capped(FILTER_STDIN_MAX)
+    read_stdin_capped(HANDLE_STDIN_MAX)
 }
 
 fn read_stdin_capped(max: usize) -> Result<Vec<u8>, ProcessError> {

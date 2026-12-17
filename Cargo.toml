@@ -13,12 +13,10 @@ members = [
 ]
 
 [workspace.dependencies]
-# Shared CID protocol + filter helpers from the dispatcher monorepo.
-# Bump `rev` when you intentionally track a newer protocol revision.
-# Kept on f396cb9 (FILTER_STDIN_MAX) so the scaffold builds; #23 renamed that
-# constant to HANDLE_STDIN_MAX — bump rev and rename together when ready.
-cid-protocol = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "f396cb9d77fcf38aa05bca0bf96ea9bd6ce61b2c", package = "cid-protocol" }
-cid-intention-filter = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "f396cb9d77fcf38aa05bca0bf96ea9bd6ce61b2c", package = "cid-intention-filter" }
+# Local path deps on sibling checkout feat/process-timeout-from-state-cell
+# (commit 345c5cc). Switch to git `rev` once that dispatcher branch is on origin.
+cid-protocol = { path = "../ckb-common-intention-dispatcher/protocol", package = "cid-protocol" }
+cid-intention-filter = { path = "../ckb-common-intention-dispatcher/crates/cid-intention-filter", package = "cid-intention-filter" }
 
 ckb-cinnabar-verifier = { git = "https://github.com/ashuralyk/ckb-cinnabar", rev = "8cd49b0dea7306c61d2977a660491f896440251b" }
 ckb-ssri-std = { git = "https://github.com/ashuralyk/ckb-ssri-std", rev = "8c2c245" }

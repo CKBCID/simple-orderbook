@@ -1,0 +1,403 @@
+//! Price-time matching within one fed Intention window.
+
+use alloc::vec::Vec;
+
+use crate::payload::PayloadV0;
+use crate::price::{
+    base_min_for_quote_min, decimals_of, net_after_fee, price_within_slippage,
+    quote_min_for_base_min, type_hash_of_target,
+};
+use crate::state::{find_pair, OrderbookState, TradingPair};
+
+/// Side relative to the pair's base asset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchSide {
+    /// Selling base for quote (ask).
+    SellBase,
+    /// Buying base with quote (bid).
+    BuyBase,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatchError {
+    InvalidPayload,
+    UnsupportedPair,
+    SameAsset,
+    ZeroAmount,
+}
+
+/// One live Intention prepared for matching.
+#[derive(Clone, Debug)]
+pub struct OpenOrder {
+    pub index: usize,
+    pub payload: PayloadV0,
+    /// Type hash of the asset locked in the Intention (CKB = zeros).
+    pub current_asset: [u8; 32],
+    /// Spendable amount in min units (CKB free capacity or xUDT amount).
+    pub amount_min: u128,
+    pub confirmation_block_number: u64,
+    /// Feed order within this round (lower = earlier fed).
+    pub feed_seq: u32,
+}
+
+impl OpenOrder {
+    pub fn effective_time(&self) -> u64 {
+        effective_order_time(self.payload.order_time, self.confirmation_block_number)
+    }
+
+    pub fn side_on(&self, pair: &TradingPair) -> Result<MatchSide, MatchError> {
+        let target = type_hash_of_target(&self.payload.target);
+        if self.current_asset == target {
+            return Err(MatchError::SameAsset);
+        }
+        if self.current_asset == pair.base && target == pair.quote {
+            Ok(MatchSide::SellBase)
+        } else if self.current_asset == pair.quote && target == pair.base {
+            Ok(MatchSide::BuyBase)
+        } else {
+            Err(MatchError::UnsupportedPair)
+        }
+    }
+}
+
+pub fn effective_order_time(order_time: u64, confirmation_block_number: u64) -> u64 {
+    if order_time == 0 {
+        confirmation_block_number
+    } else {
+        order_time
+    }
+}
+
+/// One fill between two orders at a trade price.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchFill {
+    pub ask_index: usize,
+    pub bid_index: usize,
+    /// Trade price (display fixed-point) = earlier order's limit.
+    pub trade_price: u128,
+    /// Base amount exchanged (min units), before fees.
+    pub base_amount: u128,
+    /// Quote amount exchanged (min units), before fees. Includes rounding remainder to counterparty.
+    pub quote_amount: u128,
+    pub ask_residual_seq: u64,
+    pub bid_residual_seq: u64,
+    /// Effective order time to stamp on residuals.
+    pub ask_order_time: u64,
+    pub bid_order_time: u64,
+}
+
+/// Result of matching one window.
+#[derive(Clone, Debug, Default)]
+pub struct MatchPlan {
+    pub fills: Vec<MatchFill>,
+}
+
+/// Match asks and bids inside `orders` for pairs listed in `state`.
+///
+/// Price-time priority only among fed Intentions. Trade price = earlier order's
+/// limit; equal time → earlier `feed_seq`. Slippage judged on net after fees.
+/// Zero delivery after floor → bump to ≥1 min unit or skip.
+pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
+    let fee = state.fee_rate_permille;
+    let mut remaining: Vec<(usize, u128)> = orders
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (i, o.amount_min))
+        .collect();
+    let mut plan = MatchPlan::default();
+
+    // Collect valid (order_idx, side, pair_idx) 
+    let mut asks: Vec<usize> = Vec::new();
+    let mut bids: Vec<usize> = Vec::new();
+    let mut pair_of: Vec<Option<usize>> = alloc::vec![None; orders.len()];
+    let mut side_of: Vec<Option<MatchSide>> = alloc::vec![None; orders.len()];
+
+    for (i, order) in orders.iter().enumerate() {
+        if order.amount_min == 0 || order.payload.price == 0 {
+            continue;
+        }
+        let target = type_hash_of_target(&order.payload.target);
+        let Some(pair) = find_pair(state, &order.current_asset, &target) else {
+            continue;
+        };
+        let pair_idx = state.pairs.iter().position(|p| p == pair).unwrap();
+        let Ok(side) = order.side_on(pair) else {
+            continue;
+        };
+        pair_of[i] = Some(pair_idx);
+        side_of[i] = Some(side);
+        match side {
+            MatchSide::SellBase => asks.push(i),
+            MatchSide::BuyBase => bids.push(i),
+        }
+    }
+
+    // Sort asks: lower price first, then earlier time, then earlier feed
+    asks.sort_by(|&a, &b| {
+        let oa = &orders[a];
+        let ob = &orders[b];
+        oa.payload
+            .price
+            .cmp(&ob.payload.price)
+            .then(oa.effective_time().cmp(&ob.effective_time()))
+            .then(oa.feed_seq.cmp(&ob.feed_seq))
+    });
+    // Sort bids: higher price first, then earlier time, then earlier feed
+    bids.sort_by(|&a, &b| {
+        let oa = &orders[a];
+        let ob = &orders[b];
+        ob.payload
+            .price
+            .cmp(&oa.payload.price)
+            .then(oa.effective_time().cmp(&ob.effective_time()))
+            .then(oa.feed_seq.cmp(&ob.feed_seq))
+    });
+
+    for &ai in &asks {
+        let ask_pair = match pair_of[ai] {
+            Some(p) => p,
+            None => continue,
+        };
+        for &bi in &bids {
+            if pair_of[bi] != Some(ask_pair) {
+                continue;
+            }
+            let ask_rem = remaining[ai].1;
+            let bid_rem = remaining[bi].1;
+            if ask_rem == 0 || bid_rem == 0 {
+                continue;
+            }
+            let ask = &orders[ai];
+            let bid = &orders[bi];
+            let pair = &state.pairs[ask_pair];
+            let b_dec = decimals_of(&pair.base);
+            let q_dec = decimals_of(&pair.quote);
+
+            // Cross if bid.price >= ask.price
+            if bid.payload.price < ask.payload.price {
+                continue;
+            }
+
+            // Trade price = earlier order's limit; equal time → earlier feed_seq
+            let trade_price = {
+                let at = ask.effective_time();
+                let bt = bid.effective_time();
+                if at < bt || (at == bt && ask.feed_seq <= bid.feed_seq) {
+                    ask.payload.price
+                } else {
+                    bid.payload.price
+                }
+            };
+
+            // Ask sells base; bid pays quote. Determine max fill.
+            // ask_rem is base_min; bid_rem is quote_min
+            let _quote_for_ask =
+                match quote_min_for_base_min(ask_rem, trade_price, b_dec, q_dec) {
+                    Some(q) if q > 0 => q,
+                    _ => continue,
+                };
+            let base_for_bid =
+                match base_min_for_quote_min(bid_rem, trade_price, b_dec, q_dec) {
+                    Some(b) if b > 0 => b,
+                    _ => continue,
+                };
+
+            let mut base_amt = ask_rem.min(base_for_bid);
+            let mut quote_amt =
+                match quote_min_for_base_min(base_amt, trade_price, b_dec, q_dec) {
+                    Some(q) => q,
+                    None => continue,
+                };
+            if quote_amt > bid_rem {
+                // shrink base to what bid can pay
+                base_amt = match base_min_for_quote_min(bid_rem, trade_price, b_dec, q_dec) {
+                    Some(b) => b,
+                    None => continue,
+                };
+                quote_amt = match quote_min_for_base_min(base_amt, trade_price, b_dec, q_dec) {
+                    Some(q) => q,
+                    None => continue,
+                };
+            }
+
+            // Zero-delivery bump: ensure both sides deliver ≥ 1 min unit
+            if base_amt == 0 || quote_amt == 0 {
+                let bumped_base = base_amt.max(1);
+                let bumped_quote =
+                    match quote_min_for_base_min(bumped_base, trade_price, b_dec, q_dec) {
+                        Some(q) => q.max(1),
+                        None => continue,
+                    };
+                if bumped_base > ask_rem || bumped_quote > bid_rem {
+                    continue;
+                }
+                base_amt = bumped_base;
+                quote_amt = bumped_quote;
+            }
+
+            // Slippage on net after fees
+            // Ask gives base, receives quote net
+            let ask_expected_quote =
+                match quote_min_for_base_min(base_amt, ask.payload.price, b_dec, q_dec) {
+                    Some(q) => net_after_fee(q, fee),
+                    None => continue,
+                };
+            let ask_actual_net = net_after_fee(quote_amt, fee);
+            if !price_within_slippage(ask_expected_quote, ask_actual_net, ask.payload.slippage_bps)
+            {
+                continue;
+            }
+            // Bid gives quote, receives base net
+            let bid_expected_base = net_after_fee(
+                base_min_for_quote_min(quote_amt, bid.payload.price, b_dec, q_dec).unwrap_or(0),
+                fee,
+            );
+            let bid_actual_net = net_after_fee(base_amt, fee);
+            if !price_within_slippage(bid_expected_base, bid_actual_net, bid.payload.slippage_bps) {
+                continue;
+            }
+
+            // Commit fill
+            remaining[ai].1 -= base_amt;
+            remaining[bi].1 -= quote_amt;
+            plan.fills.push(MatchFill {
+                ask_index: ai,
+                bid_index: bi,
+                trade_price,
+                base_amount: base_amt,
+                quote_amount: quote_amt,
+                ask_residual_seq: ask.payload.residual_seq.saturating_add(1),
+                bid_residual_seq: bid.payload.residual_seq.saturating_add(1),
+                ask_order_time: ask.effective_time(),
+                bid_order_time: bid.effective_time(),
+            });
+        }
+    }
+
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::payload::{TargetAsset, PayloadV0};
+    use crate::price::{CKB_TYPE_HASH, PRICE_SCALE};
+    use crate::state::{OrderbookState, TradingPair};
+    use cid_protocol::Script;
+
+    fn state_ckb_xudt() -> OrderbookState {
+        OrderbookState {
+            timeout_blocks: 25,
+            xudt_fee_lock: Script {
+                code_hash: [1; 32],
+                hash_type: 1,
+                args: alloc::vec![],
+            },
+            pairs: alloc::vec![TradingPair {
+                base: CKB_TYPE_HASH,
+                quote: [0xDD; 32],
+            }],
+            fee_rate_permille: 3,
+        }
+    }
+
+    fn order(
+        index: usize,
+        side_sell_base: bool,
+        price: u128,
+        amount: u128,
+        time: u64,
+        feed: u32,
+    ) -> OpenOrder {
+        let xudt = [0xDD; 32];
+        let (current, target, amt) = if side_sell_base {
+            (CKB_TYPE_HASH, TargetAsset::Xudt(xudt), amount)
+        } else {
+            (xudt, TargetAsset::Ckb, amount)
+        };
+        OpenOrder {
+            index,
+            payload: PayloadV0 {
+                version: 0,
+                target,
+                price,
+                slippage_bps: 10_000, // allow any for unit test
+                residual_seq: 0,
+                order_time: time,
+            },
+            current_asset: current,
+            amount_min: amt,
+            confirmation_block_number: time,
+            feed_seq: feed,
+        }
+    }
+
+    #[test]
+    fn matches_crossing_orders_at_earlier_price() {
+        let st = state_ckb_xudt();
+        // Ask at 2.0, Bid at 3.0 → trade at ask's 2.0 (ask earlier)
+        let orders = alloc::vec![
+            order(0, true, 2 * PRICE_SCALE, 100_000_000, 10, 0), // sell 1 CKB
+            order(1, false, 3 * PRICE_SCALE, 2_000_000_000_000_000_000, 20, 1), // buy with 2 xUDT
+        ];
+        let plan = match_window(&st, &orders);
+        assert_eq!(plan.fills.len(), 1);
+        let f = &plan.fills[0];
+        assert_eq!(f.trade_price, 2 * PRICE_SCALE);
+        assert_eq!(f.base_amount, 100_000_000);
+        assert_eq!(f.quote_amount, 2_000_000_000_000_000_000);
+        assert_eq!(f.ask_order_time, 10);
+        assert_eq!(f.bid_order_time, 20);
+    }
+
+    #[test]
+    fn equal_time_uses_feed_seq_for_price() {
+        let st = state_ckb_xudt();
+        let orders = alloc::vec![
+            order(0, true, 2 * PRICE_SCALE, 100_000_000, 10, 1), // ask fed second
+            order(1, false, 3 * PRICE_SCALE, 3_000_000_000_000_000_000, 10, 0), // bid fed first
+        ];
+        let plan = match_window(&st, &orders);
+        assert_eq!(plan.fills.len(), 1);
+        // bid earlier feed → trade at bid price 3.0
+        assert_eq!(plan.fills[0].trade_price, 3 * PRICE_SCALE);
+    }
+
+    #[test]
+    fn non_crossing_no_fill() {
+        let st = state_ckb_xudt();
+        let orders = alloc::vec![
+            order(0, true, 5 * PRICE_SCALE, 100_000_000, 10, 0),
+            order(1, false, 2 * PRICE_SCALE, 2_000_000_000_000_000_000, 10, 1),
+        ];
+        assert!(match_window(&st, &orders).fills.is_empty());
+    }
+
+    #[test]
+    fn settlement_reconciles_fees_and_residuals() {
+        use crate::price::{apply_fee_permille, net_after_fee};
+        let st = state_ckb_xudt();
+        // Partial: ask 2 CKB, bid pays for 1 CKB at price 1.0
+        let orders = alloc::vec![
+            order(0, true, PRICE_SCALE, 200_000_000, 5, 0),
+            order(1, false, PRICE_SCALE, 1_000_000_000_000_000_000, 6, 1),
+        ];
+        let plan = match_window(&st, &orders);
+        assert_eq!(plan.fills.len(), 1);
+        let f = &plan.fills[0];
+        assert_eq!(f.base_amount, 100_000_000);
+        assert_eq!(f.quote_amount, 1_000_000_000_000_000_000);
+        // Fees on each side's outflow
+        let ask_fee = apply_fee_permille(f.base_amount, 3);
+        let bid_fee = apply_fee_permille(f.quote_amount, 3);
+        assert_eq!(ask_fee, 300_000); // 0.003 CKB in shannons
+        assert_eq!(bid_fee, 3_000_000_000_000_000);
+        assert_eq!(net_after_fee(f.quote_amount, 3), f.quote_amount - bid_fee);
+        // Residuals
+        assert_eq!(f.ask_residual_seq, 1);
+        assert_eq!(f.bid_residual_seq, 1);
+        assert_eq!(f.ask_order_time, 5);
+        // Ask remaining 1 CKB would stay as residual Intention
+        assert_eq!(orders[0].amount_min - f.base_amount, 100_000_000);
+    }
+}

@@ -1,39 +1,28 @@
 # simple-orderbook
 
-CID Process example renamed for the orderbook workstream. On-chain lock + SSRI
-handlers follow the redesigned Process interface:
+CID Process for a CKB ↔ xUDT orderbook. Spec: Notion「CID Orderbook 开发细节 Spec（grill）」.
 
-`Process.init_state` / `new_context` / `batch` / `handle` / `assemble`
+## Layout
 
 | Path | Role |
 |------|------|
-| `contracts/simple_orderbook/` | RISC-V Process **lock** + SSRI (`new_context` / `batch` / `handle` / `assemble`, plus `init_state`) |
-| `crates/simple-orderbook-policy/` | Process-owned business policy (deposit floor, fee, classification, lock args) |
+| `crates/simple-orderbook-policy/` | Payload v0, state cell, fixed-point price (10^8), matching, fees |
+| `contracts/simple_orderbook/` | RISC-V Process lock + SSRI (`new_context` / `batch` / `handle` / `assemble` / `init_state`) |
 
-Codecs for `batch` / `handle` / round context use `serde_molecule` (Process-internal).
-The sequencer treats context as opaque bytes.
+## Grill highlights (2026-12-17)
 
-## Build
+- Trading pair: state cell lists `[base, quote]` type hashes (CKB = zeros).
+- Price: 1 base display = `price / 10^8` quote display; CKB 8 decimals, xUDT 18.
+- Slippage on **net** receipt after fees; zero-delivery bump to ≥1 min unit.
+- Partial fills with residual sequence; residual `order_time` verified on-chain.
+- `handle` argv: context, then Intention list (each Intention includes confirmation height).
 
-```bash
-make -C contracts/simple_orderbook prepare
-# release binary → build/release/simple_orderbook
-make -C contracts/simple_orderbook build
-```
-
-## Test (host)
+## Build / test
 
 ```bash
 cargo test -p simple-orderbook-policy
+make -C contracts/simple_orderbook prepare
+make -C contracts/simple_orderbook build
 ```
 
-## Next steps
-
-1. Customize `crates/simple-orderbook-policy` (deposit minimum, fee rate, asset rules).
-2. Adjust SSRI / Verify in `contracts/simple_orderbook/src/` as needed (orderbook matching lives in `handle` / `assemble` context).
-3. `cid process build`, then `cid process deploy --contract simple_orderbook --tag v0.1.0`.
-4. `cid process state create --contract simple_orderbook --tag v0.1.0` to mint the state cell
-   (`Process.init_state` supplies initial data). Point `processTypeHash` /
-   `--process-type-hash` at the printed state TYPE_ID script hash.
-
-See **AGENTS.md** for the Process SSRI interface and on-chain verification expectations.
+Do not deploy unless asked. On-chain tests are testnet only.
