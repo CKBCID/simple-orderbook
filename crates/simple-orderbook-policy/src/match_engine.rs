@@ -419,4 +419,18 @@ mod tests {
         // Ask remaining 1 CKB would stay as residual Intention
         assert_eq!(orders[0].amount_min - f.base_amount, 100_000_000);
     }
+
+    #[test]
+    fn multi_counterparty_ask_fills_two_bids() {
+        let st = state_ckb_xudt();
+        let orders = alloc::vec![
+            order(0, true, PRICE_SCALE, 200_000_000, 10, 0),
+            order(1, false, PRICE_SCALE, 1_000_000_000_000_000_000, 20, 1),
+            order(2, false, PRICE_SCALE, 1_000_000_000_000_000_000, 30, 2),
+        ];
+        let plan = match_window(&st, &orders);
+        assert!(plan.fills.len() >= 2, "fills={}", plan.fills.len());
+        assert!(plan.fills.iter().all(|f| f.ask_residual_seq == 1));
+    }
+
 }

@@ -10,6 +10,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use cid_protocol::{CidArgs, Script as CidScript, XUDT_AMOUNT_LEN};
 
+pub mod capacity;
 pub mod match_engine;
 pub mod payload;
 pub mod price;
@@ -19,13 +20,14 @@ pub mod state;
 pub use match_engine::{
     effective_order_time, match_window, MatchError, MatchFill, MatchPlan, MatchSide, OpenOrder,
 };
+pub use capacity::{free_ckb, occupied_capacity_shannons, SHANNONS_PER_BYTE};
 pub use settle::{plan_settlement, SettleInput, SettlementOutput, SettlementPlan};
 pub use payload::{
     decode_payload_v0, encode_payload_v0, TargetAsset, ORDERBOOK_PAYLOAD_VERSION, PayloadV0,
 };
 pub use price::{
     apply_fee_permille, decimals_of, display_price_to_quote_min, min_to_display_price,
-    net_after_fee, price_within_slippage, quote_min_for_base_min, type_hash_of_target,
+    net_after_fee, price_within_slippage, base_min_for_quote_min, quote_min_for_base_min, type_hash_of_target,
     CKB_DECIMALS, CKB_TYPE_HASH, PRICE_SCALE, XUDT_DECIMALS,
 };
 pub use state::{

@@ -329,7 +329,6 @@ pub fn assemble_handler(
         process_capacity: process_cap,
         process_occupied,
         miner_fee: provisional_fee,
-        min_cell_capacity: 146_0000_0000,
     };
     let Some(mut plan) = simple_orderbook_policy::plan_settlement(&settle_input) else {
         return Ok(Vec::new());
@@ -355,6 +354,20 @@ pub fn assemble_handler(
     let (mut outputs, mut outputs_data) =
         build_settlement_outputs(&live, &plan, &process_cell, &state)?;
 
+    // Header deps for first-order confirmation heights so on-chain Verify can
+    // load_header(input, Source::Input) and match residual.order_time.
+    let mut header_deps: Vec<Byte32> = Vec::new();
+    for &idx in &plan.spend_indices {
+        let o = &live[idx].open;
+        if o.payload.order_time == 0 && o.confirmation_block_number > 0 {
+            if let Ok(h) = host::block_hash(o.confirmation_block_number) {
+                if !header_deps.iter().any(|x| x.as_slice() == h.as_slice()) {
+                    header_deps.push(h);
+                }
+            }
+        }
+    }
+
     // Size then adjust process capacity for actual fee if shortfall remains.
     let sized = Transaction::new_builder()
         .raw(
@@ -362,6 +375,7 @@ pub fn assemble_handler(
                 .inputs(inputs.clone().pack())
                 .outputs(outputs.clone().pack())
                 .outputs_data(outputs_data.clone().into_iter().map(Bytes::from).pack())
+                .header_deps(header_deps.clone().pack())
                 .build(),
         )
         .witnesses(empty_witnesses().pack())
@@ -386,6 +400,7 @@ pub fn assemble_handler(
                 .inputs(inputs.pack())
                 .outputs(outputs.pack())
                 .outputs_data(outputs_data.into_iter().map(Bytes::from).pack())
+                .header_deps(header_deps.pack())
                 .build(),
         )
         .witnesses(empty_witnesses().pack())
