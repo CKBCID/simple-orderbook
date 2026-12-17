@@ -1,6 +1,6 @@
 //! Settlement planning from a matched window (host-testable).
 //!
-//! Capacity rules follow grill Spec section 5. One Intention may fill against
+//! Capacity rules follow grill Spec section 5.\n//!\n//! Skipped xUDT fee (state cannot fund fee cell): the fee is not collected and\n//! is **not** deducted from the payer delivery — the counterparty receives the\n//! gross fill amount for that asset (tokens balance; no burn). One Intention may fill against
 //! several counterparties in a single spend; residual_seq increments once.
 
 use alloc::vec::Vec;
@@ -131,8 +131,6 @@ pub fn plan_settlement(input: &SettleInput) -> Option<SettlementPlan> {
 
         let ask_fee = apply_fee_permille(f.base_amount, fee_rate);
         let bid_fee = apply_fee_permille(f.quote_amount, fee_rate);
-        let base_to_bid = net_after_fee(f.base_amount, fee_rate);
-        let quote_to_ask = net_after_fee(f.quote_amount, fee_rate);
 
         if remaining[f.ask_index] < f.base_amount || remaining[f.bid_index] < f.quote_amount {
             continue;
@@ -143,6 +141,8 @@ pub fn plan_settlement(input: &SettleInput) -> Option<SettlementPlan> {
 
         let snap = (process_cap, process_free, cap_left.clone(), ckb_fee_total, xudt_seller_excess, xudt_fees.len(), pay_amt.len());
         let mut ok = true;
+        let mut ask_fee_collected = false;
+        let mut bid_fee_collected = false;
 
         let fee_lock_args = input.state.xudt_fee_lock.args.len();
         if !ask_is_ckb && ask_fee > 0 {
@@ -151,9 +151,12 @@ pub fn plan_settlement(input: &SettleInput) -> Option<SettlementPlan> {
                 process_free -= fee_occ;
                 process_cap -= fee_occ;
                 xudt_fees.push((ask.current_asset, ask_fee));
+                ask_fee_collected = true;
             }
+            // else: skip fee — counterparty receives gross base (no token burn)
         } else if ask_is_ckb && ask_fee > 0 {
             ckb_fee_total = ckb_fee_total.saturating_add(ask_fee);
+            ask_fee_collected = true;
         }
         if !bid_is_ckb && bid_fee > 0 {
             let fee_occ = occupied_capacity_shannons(fee_lock_args, type_args_len(&bid.type_script), 16);
@@ -161,10 +164,23 @@ pub fn plan_settlement(input: &SettleInput) -> Option<SettlementPlan> {
                 process_free -= fee_occ;
                 process_cap -= fee_occ;
                 xudt_fees.push((bid.current_asset, bid_fee));
+                bid_fee_collected = true;
             }
         } else if bid_is_ckb && bid_fee > 0 {
             ckb_fee_total = ckb_fee_total.saturating_add(bid_fee);
+            bid_fee_collected = true;
         }
+
+        let base_to_bid = if ask_fee_collected {
+            net_after_fee(f.base_amount, fee_rate)
+        } else {
+            f.base_amount
+        };
+        let quote_to_ask = if bid_fee_collected {
+            net_after_fee(f.quote_amount, fee_rate)
+        } else {
+            f.quote_amount
+        };
 
         // Payment to ask (quote)
         {

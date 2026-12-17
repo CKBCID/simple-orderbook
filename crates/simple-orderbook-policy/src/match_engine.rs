@@ -230,6 +230,22 @@ pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
                 };
             }
 
+            // Rounding dust (grill): leftover *current* asset that cannot buy one more
+            // target min unit goes to the counterparty. When the bid is the binding
+            // limit (cannot fund base_amt+1), any unused bid quote is included in
+            // quote_amount delivered to the ask — not left on the bid residual.
+            let next_needs = quote_min_for_base_min(
+                base_amt.saturating_add(1),
+                trade_price,
+                b_dec,
+                q_dec,
+            );
+            let bid_binding = base_amt > 0
+                && next_needs.map(|q| q > bid_rem).unwrap_or(true);
+            if bid_binding && quote_amt < bid_rem {
+                quote_amt = bid_rem;
+            }
+
             // Zero-delivery bump: ensure both sides deliver ≥ 1 min unit
             if base_amt == 0 || quote_amt == 0 {
                 let bumped_base = base_amt.max(1);

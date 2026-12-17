@@ -357,6 +357,7 @@ fn verify_intention_batch_and_beneficiaries() -> Result<Option<&'static str>> {
                 spent.push(SpentOrder {
                     input_index: i,
                     lock_args: args.to_vec(),
+                    process_type_hash: cid.process_type_hash,
                     payload,
                     user_lock: cid.entry.user_lock.clone(),
                     current_asset,
@@ -405,6 +406,7 @@ fn verify_intention_batch_and_beneficiaries() -> Result<Option<&'static str>> {
 struct SpentOrder {
     input_index: usize,
     lock_args: Vec<u8>,
+    process_type_hash: [u8; 32],
     payload: simple_orderbook_policy::PayloadV0,
     user_lock: CidScript,
     current_asset: [u8; 32],
@@ -418,7 +420,6 @@ fn verify_settlement(spent: &[SpentOrder]) -> core::result::Result<(), ProcessEr
         return Err(ProcessError::BatchCountInvalid);
     }
 
-    // One spend per identical lock.
     for i in 0..spent.len() {
         for j in (i + 1)..spent.len() {
             if spent[i].lock_args == spent[j].lock_args {
@@ -427,26 +428,30 @@ fn verify_settlement(spent: &[SpentOrder]) -> core::result::Result<(), ProcessEr
         }
     }
 
-    // Effective times: payload order_time if non-zero; else confirmation height
-    // from the input cell header (must be present as a header dep).
     let mut eff: Vec<u64> = Vec::with_capacity(spent.len());
     for s in spent {
         eff.push(effective_time_on_chain(s)?);
     }
 
     let fee_rate = load_fee_rate()?;
-    let residuals = collect_residual_outputs()?;
+    let mut residuals = collect_residual_outputs()?;
     let payments = collect_payment_outputs()?;
+    let fee_cells = collect_xudt_fee_outputs()?;
 
-    // Per-spent filled amount and residual checks.
     let mut filled: Vec<u128> = Vec::with_capacity(spent.len());
     let mut residual_amt: Vec<u128> = alloc::vec![0; spent.len()];
+    let mut residual_used = alloc::vec![false; residuals.len()];
+
     for (i, s) in spent.iter().enumerate() {
         let input_amt = spent_input_amount(s)?;
         let expected_seq = s.payload.residual_seq.saturating_add(1);
-        let mut matched_residual = None;
-        for r in &residuals {
+        let mut matched: Option<usize> = None;
+        for (ri, r) in residuals.iter().enumerate() {
+            if residual_used[ri] { continue; }
+            // Tie residual to spent order: same user_lock, continuous payload,
+            // and residual lock args share process_type_hash with the spent Intention.
             if r.user_lock != s.user_lock { continue; }
+            if r.process_type_hash != s.process_type_hash { continue; }
             if r.payload.residual_seq != expected_seq { continue; }
             if r.payload.order_time != eff[i] {
                 return Err(ProcessError::BeneficiaryAmountMismatch);
@@ -457,12 +462,13 @@ fn verify_settlement(spent: &[SpentOrder]) -> core::result::Result<(), ProcessEr
             {
                 return Err(ProcessError::BeneficiaryAmountMismatch);
             }
-            matched_residual = Some(r);
+            matched = Some(ri);
             break;
         }
-        let left = if let Some(r) = matched_residual {
-            residual_amt[i] = r.amount_min;
-            r.amount_min
+        let left = if let Some(ri) = matched {
+            residual_used[ri] = true;
+            residual_amt[i] = residuals[ri].amount_min;
+            residuals[ri].amount_min
         } else {
             0
         };
@@ -475,15 +481,18 @@ fn verify_settlement(spent: &[SpentOrder]) -> core::result::Result<(), ProcessEr
         }
     }
 
-    // Reconstruct fills and check price-time, trade price, fees, net slippage.
-    verify_reconstructed_fills(spent, &eff, &filled, &payments, fee_rate)?;
+    // Unused residual outputs that look like ours are unexplained.
+    for (ri, used) in residual_used.iter().enumerate() {
+        if !used {
+            let _ = ri;
+            return Err(ProcessError::BeneficiaryAmountMismatch);
+        }
+    }
+
+    verify_reconstructed_fills(spent, &eff, &filled, &residual_amt, &payments, &fee_cells, fee_rate)?;
     Ok(())
 }
 
-/// Design (grill): for first orders (payload.order_time == 0), the assemble tx
-/// must include the creating block header as a header dep. Verify loads it via
-/// `load_header(input_index, Source::Input)` and compares residual.order_time
-/// to that header number.
 fn effective_time_on_chain(s: &SpentOrder) -> core::result::Result<u64, ProcessError> {
     if s.payload.order_time != 0 {
         return Ok(s.payload.order_time);
@@ -507,9 +516,9 @@ fn spent_input_amount(s: &SpentOrder) -> core::result::Result<u128, ProcessError
         simple_orderbook_policy::parse_xudt_amount(&s.data).ok_or(ProcessError::UnsupportedAsset)
     }
 }
-
-struct ResidualOut {
+\nstruct ResidualOut {
     user_lock: CidScript,
+    process_type_hash: [u8; 32],
     payload: simple_orderbook_policy::PayloadV0,
     amount_min: u128,
 }
@@ -518,7 +527,11 @@ struct PaymentOut {
     lock: Script,
     asset: [u8; 32],
     amount_min: u128,
-    capacity: u64,
+}
+
+struct FeeOut {
+    asset: [u8; 32],
+    amount_min: u128,
 }
 
 fn collect_residual_outputs() -> core::result::Result<Vec<ResidualOut>, ProcessError> {
@@ -550,7 +563,12 @@ fn collect_residual_outputs() -> core::result::Result<Vec<ResidualOut>, ProcessE
         } else {
             simple_orderbook_policy::parse_xudt_amount(&data).unwrap_or(0)
         };
-        out.push(ResidualOut { user_lock: cid.entry.user_lock, payload, amount_min: amount });
+        out.push(ResidualOut {
+            user_lock: cid.entry.user_lock,
+            process_type_hash: cid.process_type_hash,
+            payload,
+            amount_min: amount,
+        });
     }
     Ok(out)
 }
@@ -559,6 +577,11 @@ fn collect_payment_outputs() -> core::result::Result<Vec<PaymentOut>, ProcessErr
     let process_script = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
     let our_type_hash = our_process_type_id()?;
     let expected_cid = our_process_lock_args()?;
+    let state = {
+        let data = load_cell_data(0, Source::GroupInput).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        simple_orderbook_policy::decode_state(&data).map_err(|_| ProcessError::ReadFailed)?
+    };
+    let fee_lock = packed_script(&state.xudt_fee_lock)?;
     let mut out = Vec::new();
     for i in 0.. {
         let lock = match load_cell_lock(i, Source::Output) {
@@ -567,7 +590,7 @@ fn collect_payment_outputs() -> core::result::Result<Vec<PaymentOut>, ProcessErr
             Err(_) => return Err(ProcessError::ProcessPairInvalid),
         };
         if is_process_lock(&lock, &process_script) { continue; }
-        // Skip residual Intention outputs (CID locks for our process).
+        if lock == fee_lock { continue; }
         let args = lock.args().raw_data();
         if args.len() > PROCESS_TYPE_HASH_LEN {
             if let Ok(cid) = CidArgs::decode(&args) {
@@ -591,27 +614,70 @@ fn collect_payment_outputs() -> core::result::Result<Vec<PaymentOut>, ProcessErr
             }
             Some(t) => {
                 let h: [u8; 32] = t.calc_script_hash().unpack();
-                let amt = simple_orderbook_policy::parse_xudt_amount(&data).unwrap_or(0);
-                (h, amt)
+                (h, simple_orderbook_policy::parse_xudt_amount(&data).unwrap_or(0))
             }
         };
         if amount == 0 { continue; }
-        out.push(PaymentOut { lock, asset, amount_min: amount, capacity: cap });
+        out.push(PaymentOut { lock, asset, amount_min: amount });
     }
     Ok(out)
 }
 
-
-fn side_ask(s: &SpentOrder) -> bool {
-    // Sell base (ask): current is base-ish targeting quote. Use target: CKB target => bid (buying CKB / selling xUDT).
+fn collect_xudt_fee_outputs() -> core::result::Result<Vec<FeeOut>, ProcessError> {
+    let data = load_cell_data(0, Source::GroupInput).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let state = simple_orderbook_policy::decode_state(&data).map_err(|_| ProcessError::ReadFailed)?;
+    let fee_lock = packed_script(&state.xudt_fee_lock)?;
+    let mut out = Vec::new();
+    for i in 0.. {
+        let lock = match load_cell_lock(i, Source::Output) {
+            Ok(l) => l,
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid),
+        };
+        if lock != fee_lock { continue; }
+        let typ = load_cell_type(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        let cell_data = load_cell_data(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        let Some(t) = typ else { continue; };
+        let h: [u8; 32] = t.calc_script_hash().unpack();
+        let amt = simple_orderbook_policy::parse_xudt_amount(&cell_data).unwrap_or(0);
+        if amt > 0 {
+            out.push(FeeOut { asset: h, amount_min: amt });
+        }
+    }
+    Ok(out)
+}
+\nfn side_ask(s: &SpentOrder) -> bool {
     matches!(s.payload.target, simple_orderbook_policy::TargetAsset::Xudt(_))
+}
+
+fn ask_better(a: &SpentOrder, ae: u64, b: &SpentOrder, be: u64) -> bool {
+    // Strictly better on price-time; equal effective times are simultaneous.
+    if a.payload.price != b.payload.price {
+        return a.payload.price < b.payload.price;
+    }
+    if ae != be {
+        return ae < be;
+    }
+    false
+}
+
+fn bid_better(a: &SpentOrder, ae: u64, b: &SpentOrder, be: u64) -> bool {
+    if a.payload.price != b.payload.price {
+        return a.payload.price > b.payload.price;
+    }
+    if ae != be {
+        return ae < be;
+    }
+    false
 }
 
 fn verify_reconstructed_fills(
     spent: &[SpentOrder],
     eff: &[u64],
     filled: &[u128],
+    residual_amt: &[u128],
     payments: &[PaymentOut],
+    fee_cells: &[FeeOut],
     fee_rate: u8,
 ) -> core::result::Result<(), ProcessError> {
     let mut asks: Vec<usize> = Vec::new();
@@ -623,20 +689,52 @@ fn verify_reconstructed_fills(
         return Err(ProcessError::IncompatibleBatch);
     }
 
-    // Sort by price-time (equal effective times are simultaneous — no feed order).
+    // Price-time: a better order with a residual must not coexist with a worse
+    // order that filled, when the better order still crosses a filled counterparty.
+    // Unobservable skip reasons are rejected (grill).
+    for &ai in &asks {
+        if residual_amt[ai] == 0 { continue; }
+        for &aj in &asks {
+            if ai == aj || filled[aj] == 0 { continue; }
+            if !ask_better(&spent[ai], eff[ai], &spent[aj], eff[aj]) { continue; }
+            // Better ask ai has residual; worse ask aj filled. Reject if ai crosses
+            // any bid that aj also crosses (could have continued).
+            for &bi in &bids {
+                if filled[bi] == 0 { continue; }
+                if spent[bi].payload.price >= spent[ai].payload.price
+                    && spent[bi].payload.price >= spent[aj].payload.price
+                {
+                    return Err(ProcessError::IncompatibleBatch);
+                }
+            }
+        }
+    }
+    for &bi in &bids {
+        if residual_amt[bi] == 0 { continue; }
+        for &bj in &bids {
+            if bi == bj || filled[bj] == 0 { continue; }
+            if !bid_better(&spent[bi], eff[bi], &spent[bj], eff[bj]) { continue; }
+            for &ai in &asks {
+                if filled[ai] == 0 { continue; }
+                if spent[bi].payload.price >= spent[ai].payload.price
+                    && spent[bj].payload.price >= spent[ai].payload.price
+                {
+                    return Err(ProcessError::IncompatibleBatch);
+                }
+            }
+        }
+    }
+
     asks.sort_by(|&a, &b| {
-        spent[a].payload.price.cmp(&spent[b].payload.price)
-            .then(eff[a].cmp(&eff[b]))
+        spent[a].payload.price.cmp(&spent[b].payload.price).then(eff[a].cmp(&eff[b]))
     });
     bids.sort_by(|&a, &b| {
-        spent[b].payload.price.cmp(&spent[a].payload.price)
-            .then(eff[a].cmp(&eff[b]))
+        spent[b].payload.price.cmp(&spent[a].payload.price).then(eff[a].cmp(&eff[b]))
     });
 
     let mut rem_base: Vec<u128> = filled.to_vec();
     let mut rem_quote: Vec<u128> = filled.to_vec();
-    // For asks, filled is base; for bids, filled is quote.
-    let mut inferred: Vec<(usize, usize, u128, u128, u128)> = Vec::new(); // ask, bid, base, quote, trade_price
+    let mut inferred: Vec<(usize, usize, u128, u128, u128)> = Vec::new();
 
     for &ai in &asks {
         for &bi in &bids {
@@ -680,28 +778,74 @@ fn verify_reconstructed_fills(
             }
             if base_amt == 0 || quote_amt == 0 { continue; }
 
-            // Net slippage vs own limit
+            // Dust to counterparty when bid binding
+            let next_needs = simple_orderbook_policy::quote_min_for_base_min(
+                base_amt.saturating_add(1), trade_price, b_dec, q_dec,
+            );
+            let bid_binding = next_needs.map(|q| q > rem_quote[bi]).unwrap_or(true);
+            if bid_binding && quote_amt < rem_quote[bi] {
+                quote_amt = rem_quote[bi];
+            }
+
+            // Fee collection observed via fee cells (xUDT) or always for CKB.
+            let ask_fee_cell = fee_amount_for(&fee_cells, &ask.current_asset);
+            let bid_fee_cell = fee_amount_for(&fee_cells, &bid.current_asset);
+            // Gross vs net delivery depends on whether fee was collected for that outflow.
+            let ask_out_is_ckb = ask.current_asset == simple_orderbook_policy::CKB_TYPE_HASH;
+            let bid_out_is_ckb = bid.current_asset == simple_orderbook_policy::CKB_TYPE_HASH;
+            let ask_fee_collected = ask_out_is_ckb || ask_fee_cell > 0;
+            let bid_fee_collected = bid_out_is_ckb || bid_fee_cell > 0;
+
+            let base_delivered = if ask_fee_collected {
+                simple_orderbook_policy::net_after_fee(base_amt, fee_rate)
+            } else {
+                base_amt
+            };
+            let quote_delivered = if bid_fee_collected {
+                simple_orderbook_policy::net_after_fee(quote_amt, fee_rate)
+            } else {
+                quote_amt
+            };
+
+            // Slippage on net if fee collected, else on gross (== net when fee=0 path)
             let ask_expected = simple_orderbook_policy::net_after_fee(
                 simple_orderbook_policy::quote_min_for_base_min(
                     base_amt, ask.payload.price, b_dec, q_dec,
                 ).unwrap_or(0),
                 fee_rate,
             );
-            let ask_actual = simple_orderbook_policy::net_after_fee(quote_amt, fee_rate);
+            let ask_actual = if bid_fee_collected {
+                simple_orderbook_policy::net_after_fee(quote_amt, fee_rate)
+            } else {
+                quote_amt
+            };
+            // When fee skipped, actual is gross; compare slippage against gross expected at limit
+            let ask_expected_cmp = if bid_fee_collected {
+                ask_expected
+            } else {
+                simple_orderbook_policy::quote_min_for_base_min(
+                    base_amt, ask.payload.price, b_dec, q_dec,
+                ).unwrap_or(0)
+            };
             if !simple_orderbook_policy::price_within_slippage(
-                ask_expected, ask_actual, ask.payload.slippage_bps,
+                ask_expected_cmp, ask_actual, ask.payload.slippage_bps,
             ) {
                 continue;
             }
-            let bid_expected = simple_orderbook_policy::net_after_fee(
+            let bid_expected_cmp = if ask_fee_collected {
+                simple_orderbook_policy::net_after_fee(
+                    simple_orderbook_policy::base_min_for_quote_min(
+                        quote_amt, bid.payload.price, b_dec, q_dec,
+                    ).unwrap_or(0),
+                    fee_rate,
+                )
+            } else {
                 simple_orderbook_policy::base_min_for_quote_min(
                     quote_amt, bid.payload.price, b_dec, q_dec,
-                ).unwrap_or(0),
-                fee_rate,
-            );
-            let bid_actual = simple_orderbook_policy::net_after_fee(base_amt, fee_rate);
+                ).unwrap_or(0)
+            };
             if !simple_orderbook_policy::price_within_slippage(
-                bid_expected, bid_actual, bid.payload.slippage_bps,
+                bid_expected_cmp, base_delivered, bid.payload.slippage_bps,
             ) {
                 continue;
             }
@@ -709,10 +853,10 @@ fn verify_reconstructed_fills(
             rem_base[ai] -= base_amt;
             rem_quote[bi] -= quote_amt;
             inferred.push((ai, bi, base_amt, quote_amt, trade_price));
+            let _ = (base_delivered, quote_delivered);
         }
     }
 
-    // All filled amounts must be consumed by inferred fills (exact reconstruction).
     for &ai in &asks {
         if rem_base[ai] != 0 {
             return Err(ProcessError::BeneficiaryAmountMismatch);
@@ -727,7 +871,6 @@ fn verify_reconstructed_fills(
         return Err(ProcessError::IncompatibleBatch);
     }
 
-    // Trade price = earlier limit; equal times → either limit OK.
     for &(ai, bi, _b, _q, tp) in &inferred {
         let ask = &spent[ai];
         let bid = &spent[bi];
@@ -735,35 +878,44 @@ fn verify_reconstructed_fills(
             if tp != ask.payload.price && tp != bid.payload.price {
                 return Err(ProcessError::BeneficiaryAmountMismatch);
             }
-        } else {
-            let expected = trade_price_for(ask, bid, eff[ai], eff[bi]);
-            if tp != expected {
-                return Err(ProcessError::BeneficiaryAmountMismatch);
-            }
+        } else if tp != trade_price_for(ask, bid, eff[ai], eff[bi]) {
+            return Err(ProcessError::BeneficiaryAmountMismatch);
         }
     }
 
-    // Price-time: a worse ask must not have filled against a bid that a better
-    // remaining ask also crossed — reconstruction already walks asks in priority
-    // order, so any successful exact cover implies priority was respected.
-    // Additional check: among inferred fills, if ask A is better than ask B and
-    // both filled the same bid, A's fill must come "first" (we only check that
-    // better asks are fully using capacity before worse asks take that bid's rest,
-    // which the greedy reconstruct enforces).
-
-    // Payments: each spent order must receive net_after_fee of what they sold against.
+    // Expected payments (gross or net per fee collection)
     let mut expect_pay: Vec<(CidScript, [u8; 32], u128)> = Vec::new();
+    let mut expect_fee: Vec<([u8; 32], u128)> = Vec::new();
     for &(ai, bi, base_amt, quote_amt, _) in &inferred {
         let ask = &spent[ai];
         let bid = &spent[bi];
-        let quote_net = simple_orderbook_policy::net_after_fee(quote_amt, fee_rate);
-        let base_net = simple_orderbook_policy::net_after_fee(base_amt, fee_rate);
+        let ask_fee = simple_orderbook_policy::apply_fee_permille(base_amt, fee_rate);
+        let bid_fee = simple_orderbook_policy::apply_fee_permille(quote_amt, fee_rate);
+        let ask_is_ckb = ask.current_asset == simple_orderbook_policy::CKB_TYPE_HASH;
+        let bid_is_ckb = bid.current_asset == simple_orderbook_policy::CKB_TYPE_HASH;
+        let ask_fee_collected = ask_is_ckb || fee_amount_for(fee_cells, &ask.current_asset) > 0;
+        let bid_fee_collected = bid_is_ckb || fee_amount_for(fee_cells, &bid.current_asset) > 0;
+
+        let base_del = if ask_fee_collected {
+            simple_orderbook_policy::net_after_fee(base_amt, fee_rate)
+        } else { base_amt };
+        let quote_del = if bid_fee_collected {
+            simple_orderbook_policy::net_after_fee(quote_amt, fee_rate)
+        } else { quote_amt };
+
         let quote_asset = simple_orderbook_policy::type_hash_of_target(&ask.payload.target);
-        let base_asset = ask.current_asset;
-        add_expect(&mut expect_pay, &ask.user_lock, quote_asset, quote_net);
-        add_expect(&mut expect_pay, &bid.user_lock, base_asset, base_net);
+        add_expect(&mut expect_pay, &ask.user_lock, quote_asset, quote_del);
+        add_expect(&mut expect_pay, &bid.user_lock, ask.current_asset, base_del);
+
+        if ask_fee_collected && !ask_is_ckb && ask_fee > 0 {
+            add_fee(&mut expect_fee, ask.current_asset, ask_fee);
+        }
+        if bid_fee_collected && !bid_is_ckb && bid_fee > 0 {
+            add_fee(&mut expect_fee, bid.current_asset, bid_fee);
+        }
     }
 
+    // Exact payment match (no overpay)
     for (user, asset, amt) in &expect_pay {
         let user_script = packed_script(user)?;
         let mut found = 0u128;
@@ -772,25 +924,95 @@ fn verify_reconstructed_fills(
                 found = found.saturating_add(p.amount_min);
             }
         }
-        if found < *amt {
+        if found != *amt {
+            return Err(ProcessError::BeneficiaryAmountMismatch);
+        }
+    }
+    // No unexplained payment outputs
+    for p in payments {
+        let mut matched = false;
+        for (user, asset, _) in &expect_pay {
+            let user_script = packed_script(user)?;
+            if p.lock == user_script && p.asset == *asset {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
             return Err(ProcessError::BeneficiaryAmountMismatch);
         }
     }
 
-    let _ = fee_rate;
+    // Fee cells exact
+    for (asset, amt) in &expect_fee {
+        let found = fee_amount_for(fee_cells, asset);
+        if found != *amt {
+            return Err(ProcessError::BeneficiaryAmountMismatch);
+        }
+    }
+    for f in fee_cells {
+        let mut ok = false;
+        for (asset, _) in &expect_fee {
+            if f.asset == *asset { ok = true; break; }
+        }
+        if !ok {
+            return Err(ProcessError::BeneficiaryAmountMismatch);
+        }
+    }
+
+    // Conservation per asset: input = residual + payments + collected fees
+    verify_asset_conservation(spent, residual_amt, payments, fee_cells)?;
+    Ok(())
+}
+
+fn verify_asset_conservation(
+    spent: &[SpentOrder],
+    residual_amt: &[u128],
+    payments: &[PaymentOut],
+    fee_cells: &[FeeOut],
+) -> core::result::Result<(), ProcessError> {
+    let mut inputs: Vec<([u8; 32], u128)> = Vec::new();
+    for (i, s) in spent.iter().enumerate() {
+        let amt = spent_input_amount(s)?;
+        add_amt(&mut inputs, s.current_asset, amt);
+        let _ = residual_amt[i];
+    }
+    let mut outs: Vec<([u8; 32], u128)> = Vec::new();
+    for (i, s) in spent.iter().enumerate() {
+        if residual_amt[i] > 0 {
+            add_amt(&mut outs, s.current_asset, residual_amt[i]);
+        }
+    }
+    for p in payments {
+        add_amt(&mut outs, p.asset, p.amount_min);
+    }
+    for f in fee_cells {
+        add_amt(&mut outs, f.asset, f.amount_min);
+    }
+    // CKB fees into state are not in fee_cells; input CKB may exceed outs by the
+    // CKB fee credited to process capacity. Allow outs_ckb + ckb_fee <= inputs_ckb
+    // with ckb_fee inferred as difference when process absorbs it.
+    for (asset, in_amt) in &inputs {
+        let out_amt = outs.iter().find(|(a, _)| a == asset).map(|(_, v)| *v).unwrap_or(0);
+        if *asset == simple_orderbook_policy::CKB_TYPE_HASH {
+            if out_amt > *in_amt {
+                return Err(ProcessError::BeneficiaryAmountMismatch);
+            }
+            // remainder goes to state as fee/excess — OK
+        } else if out_amt != *in_amt {
+            return Err(ProcessError::BeneficiaryAmountMismatch);
+        }
+    }
+    for (asset, out_amt) in &outs {
+        if inputs.iter().all(|(a, _)| a != asset) && *out_amt > 0 {
+            return Err(ProcessError::BeneficiaryAmountMismatch);
+        }
+    }
     Ok(())
 }
 
 fn trade_price_for(ask: &SpentOrder, bid: &SpentOrder, at: u64, bt: u64) -> u128 {
-    if at < bt {
-        ask.payload.price
-    } else if bt < at {
-        bid.payload.price
-    } else {
-        // Simultaneous: Verify accepts either limit; reconstruct uses ask's when equal
-        // (feed order is off-chain). Matching either is OK for the equality check above.
-        ask.payload.price
-    }
+    if at < bt { ask.payload.price } else if bt < at { bid.payload.price } else { ask.payload.price }
 }
 
 fn add_expect(out: &mut Vec<(CidScript, [u8; 32], u128)>, user: &CidScript, asset: [u8; 32], amt: u128) {
@@ -801,7 +1023,26 @@ fn add_expect(out: &mut Vec<(CidScript, [u8; 32], u128)>, user: &CidScript, asse
     }
 }
 
-fn our_process_type_id() -> core::result::Result<[u8; 32], ProcessError> {
+fn add_fee(out: &mut Vec<([u8; 32], u128)>, asset: [u8; 32], amt: u128) {
+    if let Some(e) = out.iter_mut().find(|(a, _)| *a == asset) {
+        e.1 = e.1.saturating_add(amt);
+    } else {
+        out.push((asset, amt));
+    }
+}
+
+fn add_amt(out: &mut Vec<([u8; 32], u128)>, asset: [u8; 32], amt: u128) {
+    if let Some(e) = out.iter_mut().find(|(a, _)| *a == asset) {
+        e.1 = e.1.saturating_add(amt);
+    } else {
+        out.push((asset, amt));
+    }
+}
+
+fn fee_amount_for(fees: &[FeeOut], asset: &[u8; 32]) -> u128 {
+    fees.iter().filter(|f| f.asset == *asset).map(|f| f.amount_min).sum()
+}
+\nfn our_process_type_id() -> core::result::Result<[u8; 32], ProcessError> {
     let typ = load_cell_type(0, Source::GroupInput)
         .or_else(|_| load_cell_type(0, Source::GroupOutput))
         .map_err(|_| ProcessError::ProcessPairInvalid)?;
