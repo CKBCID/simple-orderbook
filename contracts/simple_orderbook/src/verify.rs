@@ -516,7 +516,8 @@ fn spent_input_amount(s: &SpentOrder) -> core::result::Result<u128, ProcessError
         simple_orderbook_policy::parse_xudt_amount(&s.data).ok_or(ProcessError::UnsupportedAsset)
     }
 }
-\nstruct ResidualOut {
+
+struct ResidualOut {
     user_lock: CidScript,
     process_type_hash: [u8; 32],
     payload: simple_orderbook_policy::PayloadV0,
@@ -646,7 +647,8 @@ fn collect_xudt_fee_outputs() -> core::result::Result<Vec<FeeOut>, ProcessError>
     }
     Ok(out)
 }
-\nfn side_ask(s: &SpentOrder) -> bool {
+
+fn side_ask(s: &SpentOrder) -> bool {
     matches!(s.payload.target, simple_orderbook_policy::TargetAsset::Xudt(_))
 }
 
@@ -1042,7 +1044,8 @@ fn add_amt(out: &mut Vec<([u8; 32], u128)>, asset: [u8; 32], amt: u128) {
 fn fee_amount_for(fees: &[FeeOut], asset: &[u8; 32]) -> u128 {
     fees.iter().filter(|f| f.asset == *asset).map(|f| f.amount_min).sum()
 }
-\nfn our_process_type_id() -> core::result::Result<[u8; 32], ProcessError> {
+
+fn our_process_type_id() -> core::result::Result<[u8; 32], ProcessError> {
     let typ = load_cell_type(0, Source::GroupInput)
         .or_else(|_| load_cell_type(0, Source::GroupOutput))
         .map_err(|_| ProcessError::ProcessPairInvalid)?;
