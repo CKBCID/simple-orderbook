@@ -8,10 +8,10 @@ use cid_intention_filter::{
     FILTER_ACCEPTED, FILTER_DEPOSIT_BELOW_MINIMUM, FILTER_MALFORMED_CELL, FILTER_MALFORMED_DIGEST,
     FILTER_UNSUPPORTED_ASSET,
 };
-use simple_orderbook_policy::classify_intention_excluding_process_lock;
 use cid_protocol::Script as CidScript;
 use ckb_std::ckb_types::packed::{CellOutput, Script};
 use ckb_std::ckb_types::prelude::*;
+use simple_orderbook_policy::classify_intention_excluding_process_lock;
 
 use crate::ProcessError;
 

@@ -1,13 +1,19 @@
+//! SSRI handlers: `Process.init_state` / `new_context` / `batch` / `handle` / `assemble`.
+//!
+//! Wire codecs come from `cid-intention-filter` (the same crate the sequencer
+//! uses), so handle argv and batch stdout cannot drift from the backend.
+//! Context bytes are opaque to the sequencer (grill 9.12 / 9.15).
+
 extern crate alloc;
 
-use crate::classify::{
-    classify_live_intention_excluding, classify_packed_intention,
-};
+use crate::classify::{classify_live_intention_excluding, classify_packed_intention};
 use crate::host::{self, HostCell};
 use crate::ProcessError;
 use alloc::vec::Vec;
-use cid_intention_filter::{read_capped_from, FILTER_ACCEPTED, HANDLE_STDIN_MAX};
-use simple_orderbook_policy::{fee_from_tx_molecule_len, ProcessLockArgs};
+use cid_intention_filter::{
+    decode_handle_request, decode_intention_list, encode_batch_plan, read_capped_from, BatchPlan,
+    IntentionCell, Order, FILTER_ACCEPTED, HANDLE_STDIN_MAX,
+};
 use cid_protocol::{CidArgs, TYPE_ID_CODE_HASH};
 use ckb_cinnabar_verifier::ssri::{SsriArgs, SsriSource};
 use ckb_ssri_std::indexer::{
@@ -18,46 +24,21 @@ use ckb_std::ckb_types::packed::{
 };
 use ckb_std::ckb_types::prelude::*;
 use serde::{Deserialize, Serialize};
+use simple_orderbook_policy::{
+    fee_from_tx_molecule_len, occupied_capacity_shannons, packed_script_args_len, plan_settlement,
+    ProcessLockArgs, SettleInput, SettlementOutput, SettlementPlan, CKB_TYPE_HASH,
+    FEE_RATE_DEFAULT_PERMILLE,
+};
 
-/// Max Intentions the sequencer may feed this round (scaffold default).
+/// Max Intentions the sequencer may feed this round.
 const MAX_INTENTIONS: u32 = 4;
-/// Intentions per `Process.handle` call (scaffold default).
+/// Upper bound on Intentions per `Process.handle` call (grill 9.24: a maximum,
+/// not a fixed count).
 const HANDLE_SIZE: u32 = 4;
-
-const SHANNONS_PER_BYTE: u64 = 100_000_000;
-
-
-/// Indexer scan order for `Process.batch` (molecule union: Asc = 0, Desc = 1).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub enum Order {
-    Asc,
-    Desc,
-}
-
-/// `Process.batch` stdout — serde_molecule table.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BatchPlan {
-    pub max_intentions: u32,
-    pub order: Order,
-    pub handle_size: u32,
-}
-
-/// One Intention cell as fed to `Process.handle` (packed OutPoint / CellOutput + data).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IntentionCell {
-    pub out_point: Vec<u8>,
-    pub output: Vec<u8>,
-    pub data: Vec<u8>,
-    pub confirmation_block_number: u64,
-}
-
-/// `Process.handle` stdin — serde_molecule table.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct HandleRequest {
-    pub context: Vec<u8>,
-    #[serde(with = "serde_molecule::dynvec_serde")]
-    pub intentions: Vec<IntentionCell>,
-}
+/// First-pass transaction size guess for the miner-fee fixed point.
+const INITIAL_TX_LEN: u64 = 2048;
+/// Passes allowed before giving up on a self-consistent miner fee.
+const MAX_FEE_PASSES: usize = 4;
 
 /// Process-internal round context (opaque to the sequencer; serde_molecule table).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -66,11 +47,11 @@ pub struct RoundContext {
     pub selected: Vec<IntentionCell>,
 }
 
-fn encode_context(ctx: &RoundContext) -> Result<Vec<u8>, ProcessError> {
+fn encode_context(ctx: &RoundContext) -> core::result::Result<Vec<u8>, ProcessError> {
     serde_molecule::to_vec(ctx, false).map_err(|_| ProcessError::ReadFailed)
 }
 
-fn decode_context(bytes: &[u8]) -> Result<RoundContext, ProcessError> {
+fn decode_context(bytes: &[u8]) -> core::result::Result<RoundContext, ProcessError> {
     if bytes.is_empty() {
         return Ok(RoundContext::default());
     }
@@ -79,20 +60,33 @@ fn decode_context(bytes: &[u8]) -> Result<RoundContext, ProcessError> {
 
 /// SSRI handler for `Process.init_state`.
 ///
-/// Stdin: `instance_salt` bytes (may be empty).
+/// Stdin: `instance_salt` (opaque bytes; may be empty), or a canonically
+/// encoded [`simple_orderbook_policy::OrderbookState`] table when the deployer
+/// configures pairs / fee lock / fee rate / timeout up front. Anything else
+/// falls back to the default state (5-minute timeout, no pairs, 3‰ fee), which
+/// settles nothing until the state cell is configured.
 /// Stdout: **only** the initial Process state cell data.
-///
-/// Default returns empty data so Process authors can fill in an encoding later.
-/// The salt is accepted (and ignored) so a later implementation can key off it
-/// without changing the SSRI calling convention.
 pub fn init_state_handler(
     _src: &SsriSource,
     _args: SsriArgs,
 ) -> core::result::Result<Vec<u8>, ProcessError> {
-    let _instance_salt = read_stdin().unwrap_or_default();
-    // Default: ~5 min timeout (25 blocks), empty fee lock, no pairs, 3‰ fee.
-    // Deploy tooling should replace pairs / fee lock before going live.
-    let state = simple_orderbook_policy::OrderbookState {
+    let stdin = read_stdin().unwrap_or_default();
+    let state = match simple_orderbook_policy::decode_state(&stdin) {
+        Ok(state)
+            if simple_orderbook_policy::encode_state(&state)
+                .ok()
+                .as_deref()
+                == Some(&stdin[..]) =>
+        {
+            state
+        }
+        _ => default_state(),
+    };
+    simple_orderbook_policy::encode_state(&state).map_err(|_| ProcessError::ReadFailed)
+}
+
+fn default_state() -> simple_orderbook_policy::OrderbookState {
+    simple_orderbook_policy::OrderbookState {
         timeout_blocks: 25,
         xudt_fee_lock: cid_protocol::Script {
             code_hash: [0u8; 32],
@@ -100,16 +94,14 @@ pub fn init_state_handler(
             args: Vec::new(),
         },
         pairs: Vec::new(),
-        fee_rate_permille: simple_orderbook_policy::FEE_RATE_DEFAULT_PERMILLE,
-    };
-    simple_orderbook_policy::encode_state(&state).map_err(|_| ProcessError::ReadFailed)
+        fee_rate_permille: FEE_RATE_DEFAULT_PERMILLE,
+    }
 }
 
 /// SSRI handler for `Process.new_context`.
 ///
-/// Stdin: empty.
-/// Stdout: initial round context as raw bytes (Process-internal serde).
-/// Does not use host queries (executor MockHost).
+/// Stdin: empty. Stdout: initial round context as raw bytes (Process-internal
+/// serde). Does not use host queries (grill 9.13).
 pub fn new_context_handler(
     _src: &SsriSource,
     _args: SsriArgs,
@@ -119,8 +111,7 @@ pub fn new_context_handler(
 
 /// SSRI handler for `Process.batch`.
 ///
-/// Stdin: empty.
-/// Stdout: serde_molecule `BatchPlan` table
+/// Stdin: empty. Stdout: serde_molecule `BatchPlan` table
 /// (`max_intentions`, `order`, `handle_size`).
 pub fn batch_handler(
     _src: &SsriSource,
@@ -131,18 +122,20 @@ pub fn batch_handler(
         order: Order::Asc,
         handle_size: HANDLE_SIZE,
     };
-    serde_molecule::to_vec(&plan, false).map_err(|_| ProcessError::ReadFailed)
+    encode_batch_plan(&plan).map_err(|_| ProcessError::ReadFailed)
 }
-
 
 /// SSRI handler for `Process.handle`.
 ///
-/// Grill: argv[1] = context bytes (hex), argv[2] = Intention list (hex).
-/// Falls back to legacy stdin `HandleRequest` when argv slots are absent.
+/// Grill 9.18 / 9.19: argv[1] = context, argv[2] = Intention array (each item
+/// carries out point, output, data and confirmation height). The legacy stdin
+/// `HandleRequest` is still accepted when the argv slots are absent.
 /// Stdout: updated opaque context bytes.
 ///
 /// Selected order = actual feed order for this round. Invalid / non-orderbook
-/// Intentions are not selected and stay live.
+/// Intentions are not selected and stay live (grill 2.6 / 2.11 / 2.17). Two
+/// Intentions with the same lock but different out points are both kept
+/// (grill 8.15); only the settlement limits one spend per lock.
 pub fn handle_handler(
     _src: &SsriSource,
     args: SsriArgs,
@@ -150,51 +143,64 @@ pub fn handle_handler(
     let (context_bytes, intentions) = read_handle_args(args)?;
     let mut ctx = decode_context(&context_bytes)?;
     for cell in &intentions {
-        // Asset / cell shape gate first.
-        if classify_packed_intention(&cell.output, &cell.data) != FILTER_ACCEPTED {
-            continue; // stay live
-        }
-        // Orderbook payload gate: malformed → stay live.
-        let Ok(output) = CellOutput::from_slice(&cell.output) else {
-            continue;
-        };
-        let Ok(cid) = CidArgs::decode(&output.lock().args().raw_data()) else {
-            continue;
-        };
-        if simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data).is_err() {
-            continue;
-        }
         if (ctx.selected.len() as u32) >= MAX_INTENTIONS {
             break;
+        }
+        if !is_selectable(cell) {
+            continue; // stays live
         }
         ctx.selected.push(cell.clone());
     }
     encode_context(&ctx)
 }
 
-struct LiveOrder {
-    view: IntentionView,
-    open: simple_orderbook_policy::OpenOrder,
-    confirmation_block_number: u64,
-    /// Packed Intention lock script (code_hash/hash_type/args) for residual.
-    lock_code_hash: [u8; 32],
-    lock_hash_type: u8,
+/// Orderbook gate for one fed Intention. No chain queries (grill 9.14).
+fn is_selectable(cell: &IntentionCell) -> bool {
+    if classify_packed_intention(&cell.output, &cell.data) != FILTER_ACCEPTED {
+        return false;
+    }
+    let Ok(output) = CellOutput::from_slice(&cell.output) else {
+        return false;
+    };
+    let Ok(cid) = CidArgs::decode(&output.lock().args().raw_data()) else {
+        return false;
+    };
+    let Ok(payload) = simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data) else {
+        return false;
+    };
+    // Same asset on both sides is an invalid order (grill 2.6).
+    let current = match output.type_().to_opt() {
+        Some(t) => {
+            let hash: [u8; 32] = t.calc_script_hash().unpack();
+            hash
+        }
+        None => CKB_TYPE_HASH,
+    };
+    current != simple_orderbook_policy::type_hash_of_target(&payload.target)
 }
 
-struct IntentionView {
-    capacity: u64,
-    lock_args: Vec<u8>,
-    data: Vec<u8>,
-    type_script: Option<Script>,
+/// One live Intention resolved for this round.
+struct LiveOrder {
     out_point: OutPoint,
+    open: simple_orderbook_policy::OpenOrder,
+    /// Packed Intention lock identity (code_hash / hash_type) for the residual.
+    lock_code_hash: [u8; 32],
+    lock_hash_type: u8,
+    type_script: Option<Script>,
 }
 
 /// SSRI handler for `Process.assemble`.
 ///
-/// Context from argv[1] (hex); stdin fallback only if argv absent.
-/// Stdout: empty = none; otherwise packed molecule `Transaction`.
+/// Context from argv[1]; stdin fallback only if argv is absent.
+/// Stdout: empty = none (skip this round); otherwise a complete molecule
+/// `Transaction` (`inputs`, `outputs`, `outputs_data`, `cell_deps`,
+/// `header_deps`, `witnesses`).
 ///
-/// Builds a matched settlement via `plan_settlement` / `match_window`.
+/// The returned transaction is the canonical settlement for the fed Intentions
+/// and is sized so that the state cell pays exactly the miner fee its own
+/// length requires. The host may merge `cell_deps` and then top the state
+/// recreate up to the final fee; on-chain Verify re-plans with the fee the
+/// transaction actually pays.
 pub fn assemble_handler(
     _src: &SsriSource,
     args: SsriArgs,
@@ -205,24 +211,18 @@ pub fn assemble_handler(
         return Ok(Vec::new());
     }
 
-    let _ = host::block_hash(0);
-
-    let count = ctx.selected.len() as u32;
-    if !(1..=MAX_INTENTIONS).contains(&count) {
-        return Err(ProcessError::IncompatibleBatch);
-    }
-
+    // One Process per round.
     let mut process_type_hash: Option<[u8; 32]> = None;
     for cell in &ctx.selected {
         let output = CellOutput::from_slice(&cell.output).map_err(|_| ProcessError::ReadFailed)?;
         let cid = CidArgs::decode(&output.lock().args().raw_data())
             .map_err(|_| ProcessError::IncompatibleBatch)?;
-        if let Some(expected) = process_type_hash {
-            if cid.process_type_hash != expected {
-                return Err(ProcessError::IncompatibleBatch);
+        match process_type_hash {
+            Some(expected) if cid.process_type_hash != expected => {
+                return Err(ProcessError::IncompatibleBatch)
             }
-        } else {
-            process_type_hash = Some(cid.process_type_hash);
+            None => process_type_hash = Some(cid.process_type_hash),
+            _ => {}
         }
     }
     let process_type_hash = process_type_hash.ok_or(ProcessError::IncompatibleBatch)?;
@@ -231,24 +231,90 @@ pub fn assemble_handler(
     let expected_cid = ProcessLockArgs::decode(&process_cell.output.lock().args().raw_data())
         .map_err(|_| ProcessError::ProcessLockArgsInvalid)?;
     let process_lock_code: [u8; 32] = process_cell.output.lock().code_hash().unpack();
-
     let state = simple_orderbook_policy::decode_state(&process_cell.data)
         .map_err(|_| ProcessError::ReadFailed)?;
 
-    let mut live: Vec<LiveOrder> = Vec::with_capacity(ctx.selected.len());
-    for (feed_seq, cell) in ctx.selected.iter().enumerate() {
-        let op = OutPoint::from_slice(&cell.out_point).map_err(|_| ProcessError::ReadFailed)?;
-        let item = host::get_cell_by_out_point(&op)?;
+    let live = load_live_orders(
+        &ctx.selected,
+        &process_type_hash,
+        &expected_cid,
+        &process_lock_code,
+    )?;
+    if live.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    let process_cap: u64 = process_cell.output.capacity().unpack();
+    let process_occupied = cell_occupied(&process_cell.output, process_cell.data.len())
+        .ok_or(ProcessError::ReadFailed)?;
+    let orders: Vec<_> = live.iter().map(|l| l.open.clone()).collect();
+
+    // Miner fee depends on the transaction length, which depends on the plan;
+    // capacity is fixed-width, so once the plan stops changing the length is
+    // stable. Iterate to the fixed point, skip the round if it never settles.
+    let mut miner_fee = fee_from_tx_molecule_len(INITIAL_TX_LEN);
+    for _ in 0..MAX_FEE_PASSES {
+        let input = SettleInput {
+            state: state.clone(),
+            orders: orders.clone(),
+            process_capacity: process_cap,
+            process_occupied,
+            miner_fee,
+        };
+        let Some(plan) = plan_settlement(&input) else {
+            return Ok(Vec::new());
+        };
+        let tx = build_tx(&process_op, &live, &plan, &process_cell, &state)?;
+        let fee = fee_from_tx_molecule_len(tx.as_slice().len() as u64);
+        if fee == miner_fee {
+            return Ok(tx.as_slice().to_vec());
+        }
+        miner_fee = fee;
+    }
+    Ok(Vec::new())
+}
+
+/// Occupied capacity of a cell, or `None` when its type script is malformed.
+fn cell_occupied(output: &CellOutput, data_len: usize) -> Option<u64> {
+    let type_args = match output.type_().to_opt() {
+        Some(t) => Some(packed_script_args_len(t.as_slice())?),
+        None => None,
+    };
+    Some(occupied_capacity_shannons(
+        output.lock().args().raw_data().len(),
+        type_args,
+        data_len,
+    ))
+}
+
+/// Resolve the fed Intentions against live cells. Anything that is no longer a
+/// valid orderbook Intention of this Process is dropped and stays live
+/// (grill 8.3).
+fn load_live_orders(
+    selected: &[IntentionCell],
+    process_type_hash: &[u8; 32],
+    expected_cid: &ProcessLockArgs,
+    process_lock_code: &[u8; 32],
+) -> core::result::Result<Vec<LiveOrder>, ProcessError> {
+    let mut live = Vec::with_capacity(selected.len());
+    for (feed_seq, cell) in selected.iter().enumerate() {
+        let Ok(op) = OutPoint::from_slice(&cell.out_point) else {
+            continue;
+        };
+        let Ok(item) = host::get_cell_by_out_point(&op) else {
+            continue; // spent or unknown since the scan: leave it live
+        };
         let lock = item.output.lock();
-        let live_cid = CidArgs::decode(&lock.args().raw_data())
-            .map_err(|_| ProcessError::IncompatibleBatch)?;
-        if live_cid.process_type_hash != process_type_hash {
-            return Err(ProcessError::IncompatibleBatch);
+        let Ok(cid) = CidArgs::decode(&lock.args().raw_data()) else {
+            continue;
+        };
+        if &cid.process_type_hash != process_type_hash {
+            continue;
         }
         let code_hash: [u8; 32] = lock.code_hash().unpack();
         let hash_type: u8 = lock.hash_type().into();
         if !expected_cid.matches_intention_lock(&code_hash, hash_type) {
-            return Err(ProcessError::CidLockMismatch);
+            continue;
         }
         let capacity: u64 = item.output.capacity().unpack();
         let type_script = item.output.type_().to_opt();
@@ -257,275 +323,194 @@ pub fn assemble_handler(
             capacity,
             type_script.as_ref(),
             &item.data,
-            Some(&process_lock_code),
+            Some(process_lock_code),
         );
         if reason != FILTER_ACCEPTED {
-            // Invalid at assemble time — leave live by omitting from window.
             continue;
         }
-        let payload = match simple_orderbook_policy::decode_payload_v0(&live_cid.entry.payload.data)
-        {
-            Ok(p) => p,
-            Err(()) => continue,
+        let Ok(payload) = simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data)
+        else {
+            continue;
         };
-
-        let (current_asset, amount_min, occupied) = if let Some(ref typ) = type_script {
-            let th: [u8; 32] = typ.calc_script_hash().unpack();
-            let amt = simple_orderbook_policy::parse_xudt_amount(&item.data).unwrap_or(0);
-            let occ = occupied_capacity_shannons(&item.output, item.data.len());
-            (th, amt, occ)
-        } else {
-            let occ = occupied_capacity_shannons(&item.output, item.data.len());
-            let free = capacity.saturating_sub(occ) as u128;
-            (simple_orderbook_policy::CKB_TYPE_HASH, free, occ)
+        let Some(occupied) = cell_occupied(&item.output, item.data.len()) else {
+            continue;
+        };
+        let (current_asset, amount_min) = match &type_script {
+            Some(t) => {
+                let hash: [u8; 32] = t.calc_script_hash().unpack();
+                let amount = simple_orderbook_policy::parse_xudt_amount(&item.data).unwrap_or(0);
+                (hash, amount)
+            }
+            None => (CKB_TYPE_HASH, u128::from(capacity.saturating_sub(occupied))),
         };
         if amount_min == 0 {
             continue;
         }
-
-        let type_script_bytes = type_script.as_ref().map(|t| t.as_slice().to_vec());
-        let open = simple_orderbook_policy::OpenOrder {
-            index: feed_seq,
-            payload,
-            current_asset,
-            amount_min,
-            confirmation_block_number: cell.confirmation_block_number,
-            feed_seq: feed_seq as u32,
-            lock_args: lock.args().raw_data().to_vec(),
-            user_lock: live_cid.entry.user_lock.clone(),
-            capacity,
-            type_script: type_script_bytes,
-            occupied_capacity: occupied,
-        };
         live.push(LiveOrder {
-            view: IntentionView {
-                capacity,
+            out_point: op,
+            open: simple_orderbook_policy::OpenOrder {
+                index: feed_seq,
+                payload,
+                current_asset,
+                amount_min,
+                confirmation_block_number: cell.confirmation_block_number,
+                feed_seq: feed_seq as u32,
                 lock_args: lock.args().raw_data().to_vec(),
-                data: item.data.clone(),
-                type_script,
-                out_point: op,
+                user_lock: cid.entry.user_lock.clone(),
+                capacity,
+                type_script: type_script.as_ref().map(|t| t.as_slice().to_vec()),
+                occupied_capacity: occupied,
             },
-            open,
-            confirmation_block_number: cell.confirmation_block_number,
             lock_code_hash: code_hash,
             lock_hash_type: hash_type,
+            type_script,
         });
     }
+    Ok(live)
+}
 
-    if live.len() < 2 {
-        return Ok(Vec::new());
-    }
-
-    let process_cap: u64 = process_cell.output.capacity().unpack();
-    let process_occupied =
-        occupied_capacity_shannons(&process_cell.output, process_cell.data.len());
-    // Provisional miner fee; refined after sizing.
-    let provisional_fee = fee_from_tx_molecule_len(2048);
-
-    let orders: Vec<_> = live.iter().map(|l| l.open.clone()).collect();
-    let settle_input = simple_orderbook_policy::SettleInput {
-        state: state.clone(),
-        orders,
-        process_capacity: process_cap,
-        process_occupied,
-        miner_fee: provisional_fee,
-    };
-    let Some(mut plan) = simple_orderbook_policy::plan_settlement(&settle_input) else {
-        return Ok(Vec::new());
-    };
-
-    // Build TX from plan.
-    let mut inputs = Vec::new();
+/// Build the settlement transaction in plan order: state recreate first, then
+/// payments, residuals and fee cells, one empty witness per input.
+fn build_tx(
+    process_op: &OutPoint,
+    live: &[LiveOrder],
+    plan: &SettlementPlan,
+    process_cell: &HostCell,
+    state: &simple_orderbook_policy::OrderbookState,
+) -> core::result::Result<Transaction, ProcessError> {
+    let mut inputs = Vec::with_capacity(plan.spend_indices.len() + 1);
     inputs.push(
         CellInput::new_builder()
-            .previous_output(process_op)
+            .previous_output(process_op.clone())
             .build(),
     );
     for &idx in &plan.spend_indices {
         inputs.push(
             CellInput::new_builder()
-                .previous_output(live[idx].view.out_point.clone())
+                .previous_output(live[idx].out_point.clone())
                 .build(),
         );
     }
-    let input_count = inputs.len();
-    let empty_witnesses = || -> Vec<Bytes> { (0..input_count).map(|_| Bytes::default()).collect() };
-
-    let (mut outputs, mut outputs_data) =
-        build_settlement_outputs(&live, &plan, &process_cell, &state)?;
-
-    // Header deps for first-order confirmation heights so on-chain Verify can
-    // load_header(input, Source::Input) and match residual.order_time.
-    let mut header_deps: Vec<Byte32> = Vec::new();
-    for &idx in &plan.spend_indices {
-        let o = &live[idx].open;
-        if o.payload.order_time == 0 && o.confirmation_block_number > 0 {
-            if let Ok(h) = host::block_hash(o.confirmation_block_number) {
-                if !header_deps.iter().any(|x| x.as_slice() == h.as_slice()) {
-                    header_deps.push(h);
-                }
-            }
-        }
-    }
-
-    // Size then adjust process capacity for actual fee if shortfall remains.
-    let sized = Transaction::new_builder()
-        .raw(
-            RawTransaction::new_builder()
-                .inputs(inputs.clone().pack())
-                .outputs(outputs.clone().pack())
-                .outputs_data(outputs_data.clone().into_iter().map(Bytes::from).pack())
-                .header_deps(header_deps.clone().pack())
-                .build(),
-        )
-        .witnesses(empty_witnesses().pack())
-        .build();
-    let fee = fee_from_tx_molecule_len(sized.as_slice().len() as u64);
-    if fee > provisional_fee {
-        // Rebuild process recreate with extra fee debit.
-        if let Some(simple_orderbook_policy::SettlementOutput::ProcessRecreate { capacity }) =
-            plan.outputs.get_mut(0)
-        {
-            let extra = fee - provisional_fee;
-            *capacity = capacity.saturating_sub(extra);
-        }
-        let rebuilt = build_settlement_outputs(&live, &plan, &process_cell, &state)?;
-        outputs = rebuilt.0;
-        outputs_data = rebuilt.1;
-    }
-
-    let tx = Transaction::new_builder()
+    let (outputs, outputs_data) = build_settlement_outputs(live, plan, process_cell, state)?;
+    let witnesses: Vec<Bytes> = (0..inputs.len()).map(|_| Bytes::default()).collect();
+    Ok(Transaction::new_builder()
         .raw(
             RawTransaction::new_builder()
                 .inputs(inputs.pack())
                 .outputs(outputs.pack())
                 .outputs_data(outputs_data.into_iter().map(Bytes::from).pack())
-                .header_deps(header_deps.pack())
                 .build(),
         )
-        .witnesses(empty_witnesses().pack())
-        .build();
-    Ok(tx.as_slice().to_vec())
+        .witnesses(witnesses.pack())
+        .build())
+}
+
+fn output_data(asset: [u8; 32], amount_min: u128) -> Vec<u8> {
+    if asset == CKB_TYPE_HASH {
+        Vec::new()
+    } else {
+        simple_orderbook_policy::encode_xudt_amount(amount_min)
+    }
 }
 
 fn build_settlement_outputs(
     live: &[LiveOrder],
-    plan: &simple_orderbook_policy::SettlementPlan,
+    plan: &SettlementPlan,
     process_cell: &HostCell,
     state: &simple_orderbook_policy::OrderbookState,
-) -> Result<(Vec<CellOutput>, Vec<Vec<u8>>), ProcessError> {
-    let mut outputs = Vec::new();
-    let mut outputs_data = Vec::new();
+) -> core::result::Result<(Vec<CellOutput>, Vec<Vec<u8>>), ProcessError> {
+    let mut outputs = Vec::with_capacity(plan.outputs.len());
+    let mut outputs_data = Vec::with_capacity(plan.outputs.len());
 
     for out in &plan.outputs {
         match out {
-            simple_orderbook_policy::SettlementOutput::ProcessRecreate { capacity } => {
-                let recreate = process_cell
-                    .output
-                    .clone()
-                    .as_builder()
+            SettlementOutput::ProcessRecreate { capacity } => {
+                let mut builder = CellOutput::new_builder()
                     .capacity(*capacity)
-                    .build();
-                outputs.push(recreate);
+                    .lock(process_cell.output.lock());
+                if let Some(t) = process_cell.output.type_().to_opt() {
+                    builder = builder.type_(Some(t).pack());
+                }
+                outputs.push(builder.build());
                 outputs_data.push(process_cell.data.clone());
             }
-            simple_orderbook_policy::SettlementOutput::Payment {
+            SettlementOutput::Payment {
                 user_lock,
+                asset,
                 amount_min,
                 capacity,
                 type_script,
-                asset,
                 ..
             } => {
-                let lock = packed_user_lock(user_lock)?;
                 let mut builder = CellOutput::new_builder()
                     .capacity(*capacity)
-                    .lock(lock);
-                let data = if *asset == simple_orderbook_policy::CKB_TYPE_HASH {
-                    Vec::new()
-                } else {
-                    if let Some(ref ts) = type_script {
-                        let typ = Script::from_slice(ts).map_err(|_| ProcessError::ReadFailed)?;
-                        builder = builder.type_(Some(typ).pack());
-                    }
-                    simple_orderbook_policy::encode_xudt_amount(*amount_min)
-                };
+                    .lock(packed_user_lock(user_lock)?);
+                if let Some(ts) = type_script {
+                    let typ = Script::from_slice(ts).map_err(|_| ProcessError::ReadFailed)?;
+                    builder = builder.type_(Some(typ).pack());
+                }
                 outputs.push(builder.build());
-                outputs_data.push(data);
+                outputs_data.push(output_data(*asset, *amount_min));
             }
-            simple_orderbook_policy::SettlementOutput::Residual {
-                payload,
-                capacity,
+            SettlementOutput::Residual {
+                from_index,
+                lock_args,
                 amount_min,
                 asset,
-                from_index,
+                capacity,
                 ..
             } => {
                 let src = &live[*from_index];
-                let mut cid = CidArgs::decode(&src.view.lock_args)
-                    .map_err(|_| ProcessError::IncompatibleBatch)?;
-                cid.entry.payload = cid_protocol::Payload {
-                    data: payload.clone(),
-                };
-                let new_args = cid.encode().map_err(|_| ProcessError::ReadFailed)?;
                 let lock = Script::new_builder()
                     .code_hash(
                         Byte32::from_slice(&src.lock_code_hash)
                             .map_err(|_| ProcessError::ReadFailed)?,
                     )
                     .hash_type(src.lock_hash_type)
-                    .args(Bytes::from(new_args))
+                    .args(Bytes::from(lock_args.clone()))
                     .build();
-                let mut builder = CellOutput::new_builder()
-                    .capacity(*capacity)
-                    .lock(lock);
-                let data = if *asset == simple_orderbook_policy::CKB_TYPE_HASH {
-                    Vec::new()
-                } else {
-                    if let Some(ref typ) = src.view.type_script {
-                        builder = builder.type_(Some(typ.clone()).pack());
+                let mut builder = CellOutput::new_builder().capacity(*capacity).lock(lock);
+                if *asset != CKB_TYPE_HASH {
+                    if let Some(t) = &src.type_script {
+                        builder = builder.type_(Some(t.clone()).pack());
                     }
-                    simple_orderbook_policy::encode_xudt_amount(*amount_min)
-                };
+                }
                 outputs.push(builder.build());
-                outputs_data.push(data);
+                outputs_data.push(output_data(*asset, *amount_min));
             }
-            simple_orderbook_policy::SettlementOutput::XudtFee {
+            SettlementOutput::XudtFee {
                 amount_min,
+                asset,
                 capacity,
                 type_script,
-                ..
             } => {
-                let lock = packed_user_lock(&state.xudt_fee_lock)?;
                 let mut builder = CellOutput::new_builder()
                     .capacity(*capacity)
-                    .lock(lock);
-                if let Some(ref ts) = type_script {
+                    .lock(packed_user_lock(&state.xudt_fee_lock)?);
+                if let Some(ts) = type_script {
                     let typ = Script::from_slice(ts).map_err(|_| ProcessError::ReadFailed)?;
                     builder = builder.type_(Some(typ).pack());
                 }
                 outputs.push(builder.build());
-                outputs_data.push(simple_orderbook_policy::encode_xudt_amount(*amount_min));
+                outputs_data.push(output_data(*asset, *amount_min));
             }
         }
     }
     Ok((outputs, outputs_data))
 }
 
-fn packed_user_lock(script: &cid_protocol::Script) -> Result<Script, ProcessError> {
+fn packed_user_lock(script: &cid_protocol::Script) -> core::result::Result<Script, ProcessError> {
     if !simple_orderbook_policy::is_supported_script_hash_type(script.hash_type) {
         return Err(ProcessError::BeneficiaryMissing);
     }
     Ok(Script::new_builder()
-        .code_hash(
-            Byte32::from_slice(&script.code_hash).map_err(|_| ProcessError::ReadFailed)?,
-        )
+        .code_hash(Byte32::from_slice(&script.code_hash).map_err(|_| ProcessError::ReadFailed)?)
         .hash_type(script.hash_type)
         .args(Bytes::from(script.args.clone()))
         .build())
 }
 
-fn read_assemble_context(args: SsriArgs) -> Result<Vec<u8>, ProcessError> {
+fn read_assemble_context(args: SsriArgs) -> core::result::Result<Vec<u8>, ProcessError> {
     let args = args.with_offset(1);
     if args.len() >= 1 {
         return args
@@ -538,7 +523,9 @@ fn read_assemble_context(args: SsriArgs) -> Result<Vec<u8>, ProcessError> {
 
 /// Locate the live Process state cell whose TYPE_ID script hash equals
 /// `process_type_hash`. Matches indexer page metadata before loading live data.
-fn find_process_state(process_type_hash: [u8; 32]) -> Result<(OutPoint, HostCell), ProcessError> {
+fn find_process_state(
+    process_type_hash: [u8; 32],
+) -> core::result::Result<(OutPoint, HostCell), ProcessError> {
     let search_key = SearchKey {
         script: IndexerScript {
             code_hash: TYPE_ID_CODE_HASH,
@@ -583,7 +570,7 @@ fn find_process_state(process_type_hash: [u8; 32]) -> Result<(OutPoint, HostCell
     Err(ProcessError::ReadFailed)
 }
 
-fn indexer_script_hash(script: &IndexerScript) -> Result<[u8; 32], ProcessError> {
+fn indexer_script_hash(script: &IndexerScript) -> core::result::Result<[u8; 32], ProcessError> {
     let code_hash =
         Byte32::from_slice(&script.code_hash).map_err(|_| ProcessError::HostQueryFailed)?;
     let packed = Script::new_builder()
@@ -594,17 +581,9 @@ fn indexer_script_hash(script: &IndexerScript) -> Result<[u8; 32], ProcessError>
     Ok(packed.calc_script_hash().unpack())
 }
 
-
-fn occupied_capacity_shannons(output: &CellOutput, data_len: usize) -> u64 {
-    let lock = output.lock();
-    let mut bytes = 8 + 32 + 1 + lock.args().raw_data().len() + data_len;
-    if let Some(type_script) = output.type_().to_opt() {
-        bytes += 32 + 1 + type_script.args().raw_data().len();
-    }
-    bytes as u64 * SHANNONS_PER_BYTE
-}
-
-fn read_handle_args(args: SsriArgs) -> Result<(Vec<u8>, Vec<IntentionCell>), ProcessError> {
+fn read_handle_args(
+    args: SsriArgs,
+) -> core::result::Result<(Vec<u8>, Vec<IntentionCell>), ProcessError> {
     let args = args.with_offset(1);
     if args.len() >= 2 {
         let context = args
@@ -615,31 +594,24 @@ fn read_handle_args(args: SsriArgs) -> Result<(Vec<u8>, Vec<IntentionCell>), Pro
             .as_bytes(1)
             .map_err(|_| ProcessError::ReadFailed)?
             .to_vec();
-        #[derive(Deserialize)]
-        struct IntentionList {
-            #[serde(with = "serde_molecule::dynvec_serde")]
-            intentions: Vec<IntentionCell>,
-        }
-        let list: IntentionList = serde_molecule::from_slice(&intentions_raw, false)
-            .map_err(|_| ProcessError::ReadFailed)?;
-        return Ok((context, list.intentions));
+        let intentions =
+            decode_intention_list(&intentions_raw).map_err(|_| ProcessError::ReadFailed)?;
+        return Ok((context, intentions));
     }
-    // Legacy stdin HandleRequest
+    // Legacy stdin HandleRequest (dispatcher #22 shape).
     let raw = read_stdin_capped(HANDLE_STDIN_MAX)?;
-    let req: HandleRequest =
-        serde_molecule::from_slice(&raw, false).map_err(|_| ProcessError::ReadFailed)?;
+    let req = decode_handle_request(&raw).map_err(|_| ProcessError::ReadFailed)?;
     Ok((req.context, req.intentions))
 }
 
-fn read_stdin() -> Result<Vec<u8>, ProcessError> {
+fn read_stdin() -> core::result::Result<Vec<u8>, ProcessError> {
     read_stdin_capped(HANDLE_STDIN_MAX)
 }
 
-fn read_stdin_capped(max: usize) -> Result<Vec<u8>, ProcessError> {
+fn read_stdin_capped(max: usize) -> core::result::Result<Vec<u8>, ProcessError> {
     // Accept exactly `max` bytes; reject only payloads larger than `max`.
     read_capped_from(max, |dst| {
         ckb_std::syscalls::read(0, dst).map_err(|_| cid_intention_filter::CappedReadError::Read)
     })
     .map_err(|_| ProcessError::ReadFailed)
 }
-

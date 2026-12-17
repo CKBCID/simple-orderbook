@@ -74,9 +74,7 @@ pub fn base_min_for_quote_min(
     } else {
         let factor = 10u128.checked_pow(base_decimals - quote_decimals)?;
         // base = quote * PRICE_SCALE * factor / price
-        let num = quote_min
-            .checked_mul(PRICE_SCALE)?
-            .checked_mul(factor)?;
+        let num = quote_min.checked_mul(PRICE_SCALE)?.checked_mul(factor)?;
         Some(num / price)
     }
 }
@@ -154,7 +152,8 @@ mod tests {
         // 1 CKB display = 1 xUDT display → price = 1 * 1e8
         let price = PRICE_SCALE;
         // 1 CKB min = 1e8 shannons; expect 1e18 xUDT min
-        let quote = quote_min_for_base_min(100_000_000, price, CKB_DECIMALS, XUDT_DECIMALS).unwrap();
+        let quote =
+            quote_min_for_base_min(100_000_000, price, CKB_DECIMALS, XUDT_DECIMALS).unwrap();
         assert_eq!(quote, 1_000_000_000_000_000_000);
     }
 

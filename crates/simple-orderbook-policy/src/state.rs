@@ -43,9 +43,10 @@ pub fn find_pair<'a>(
     a: &[u8; 32],
     b: &[u8; 32],
 ) -> Option<&'a TradingPair> {
-    state.pairs.iter().find(|p| {
-        (&p.base == a && &p.quote == b) || (&p.base == b && &p.quote == a)
-    })
+    state
+        .pairs
+        .iter()
+        .find(|p| (&p.base == a && &p.quote == b) || (&p.base == b && &p.quote == a))
 }
 
 pub fn is_ckb(type_hash: &[u8; 32]) -> bool {

@@ -55,11 +55,17 @@ the sequencer can pass stdout through unchanged.
 
 ### `Process.init_state`
 
-- **stdin:** `instance_salt` (opaque bytes; may be empty)
+- **stdin:** a canonically encoded `OrderbookState` table
+  (`timeout_blocks`, `xudt_fee_lock`, `pairs`, `fee_rate_permille`) — accepted
+  only when it round-trips byte-for-byte. Anything else (including empty stdin
+  and a bare `instance_salt`) falls back to the default state.
 - **stdout:** initial Process **state cell data only** (no lock/type)
-- **Default:** empty data. Replace this when the Process needs a non-empty
-  initial state. `cid process state create` runs this method in an embedded CKB-VM
-  and writes the returned bytes as the state cell's data.
+- **Default state:** `timeout_blocks = 25` (~5 min), **no trading pairs**,
+  `fee_rate_permille = 3`. With no pairs nothing settles, so configure the state
+  cell before expecting any match. `cid process state create` runs this method in
+  an embedded CKB-VM and writes the returned bytes as the state cell's data.
+- `timeout_blocks` is the **first** field because the CID lock reads it from the
+  state cell in a cell dep on `timeout_burn`.
 
 ### `Process.new_context`
 
@@ -80,19 +86,28 @@ the sequencer can pass stdout through unchanged.
 
 ### `Process.handle`
 
-- **stdin:** serde_molecule `HandleRequest` table
-  (`context: Bytes` + `intentions: dynvec` of `IntentionCell`)
+- **argv:** `argv[1]` = current context bytes (hex), `argv[2]` = serde_molecule
+  `IntentionList` (hex) — a single-field table wrapping a dynvec of
+  `IntentionCell`. Parameters are hex-encoded because Molecule bytes contain
+  `0x00`. The legacy stdin `HandleRequest` is still accepted when the argv
+  slots are absent.
 - **stdout:** updated context as raw bytes
 - **Semantics:** Process classifies / selects Intentions and updates context.
   The sequencer is only an engine — it feeds cells and forwards context; it
-  does **not** run business classification. Empty stdin is an error; an empty
-  intention list still has a molecule encoding.
-- Each `IntentionCell` is `{ out_point, output, data }` (packed molecule
-  OutPoint / CellOutput + cell data).
+  does **not** run business classification. Selected order is the actual feed
+  order; invalid / non-orderbook Intentions are not selected and stay live.
+- Each `IntentionCell` is `{ out_point, output, data, confirmation_block_number }`
+  (packed molecule OutPoint / CellOutput, cell data, and the block height that
+  confirmed the cell). The confirmation height is the first-order time when the
+  payload's `order_time` is 0, so the sequencer must feed it from indexer
+  metadata — never a hardcoded zero.
+- Two Intentions with the same lock but different out points are both kept;
+  only the settlement limits one spend per lock.
 
 ### `Process.assemble`
 
-- **stdin:** raw context bytes
+- **argv:** `argv[1]` = final context bytes (hex); stdin is only the fallback
+  when the argv slot is absent.
 - **stdout:** empty = **none** (skip this round); otherwise complete molecule
   `Transaction` (`inputs`, `outputs`, `outputs_data`, `cell_deps`,
   `header_deps`, `witnesses`)
@@ -117,9 +132,14 @@ CKB builds lock groups from **inputs**, so an output-only Process lock on first
 mint never runs. Off-chain creation tools must validate Process lock + TYPE_ID;
 on-chain Process lock checks run on **spend** (`verify.rs`):
 
-1. **Transfer** (1→1 lock pair): TYPE_ID on both sides with equal type-script hash;
-   that TYPE_ID must not appear on non-Process-lock outputs; batch `[1,4]`; unique
-   beneficiary / refund assignment; fee budget rules.
+1. **Transfer** (1→1 lock pair): identical Process lock scripts and identical
+   state data on both sides; TYPE_ID on both sides with equal type-script hash;
+   that TYPE_ID must not appear on non-Process-lock outputs. Everything else is
+   settled by re-planning the transaction with the same deterministic planner
+   `Process.assemble` uses (`check_settlement`) and requiring every output to
+   match exactly — price-time priority, slippage, fees, residual order time,
+   batch bounds and capacity accounting in one comparison. There is **no refund
+   path**: timeout and cancel refunds never spend the state cell.
 2. **Burn** rejected.
 3. **Create** path exists for completeness but is not executed for output-only mints.
 

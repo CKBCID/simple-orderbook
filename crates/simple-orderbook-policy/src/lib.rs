@@ -11,24 +11,33 @@ use alloc::vec::Vec;
 use cid_protocol::{CidArgs, Script as CidScript, XUDT_AMOUNT_LEN};
 
 pub mod capacity;
+pub mod check;
 pub mod match_engine;
 pub mod payload;
 pub mod price;
 pub mod settle;
 pub mod state;
 
-pub use match_engine::{
-    effective_order_time, match_window, MatchError, MatchFill, MatchPlan, MatchSide, OpenOrder,
+pub use capacity::{
+    free_ckb, occupied_capacity_shannons, settle_order_capacity, state_balance, OrderCapacity,
+    OrderCapacityResult, SHANNONS_PER_BYTE,
 };
-pub use capacity::{free_ckb, occupied_capacity_shannons, SHANNONS_PER_BYTE};
-pub use settle::{plan_settlement, SettleInput, SettlementOutput, SettlementPlan};
+pub use check::{check_settlement, CheckError, SettlementView, ViewOrder, ViewOutput};
+pub use match_engine::{
+    ask_strictly_better, bid_strictly_better, effective_order_time, match_window, Blocked,
+    FeePolicy, MatchError, MatchFill, MatchPlan, MatchSide, OpenOrder,
+};
 pub use payload::{
-    decode_payload_v0, encode_payload_v0, TargetAsset, ORDERBOOK_PAYLOAD_VERSION, PayloadV0,
+    decode_payload_v0, encode_payload_v0, PayloadV0, TargetAsset, ORDERBOOK_PAYLOAD_VERSION,
 };
 pub use price::{
-    apply_fee_permille, decimals_of, display_price_to_quote_min, min_to_display_price,
-    net_after_fee, price_within_slippage, base_min_for_quote_min, quote_min_for_base_min, type_hash_of_target,
-    CKB_DECIMALS, CKB_TYPE_HASH, PRICE_SCALE, XUDT_DECIMALS,
+    apply_fee_permille, base_min_for_quote_min, decimals_of, display_price_to_quote_min,
+    min_to_display_price, net_after_fee, price_within_slippage, quote_min_for_base_min,
+    type_hash_of_target, CKB_DECIMALS, CKB_TYPE_HASH, PRICE_SCALE, XUDT_DECIMALS,
+};
+pub use settle::{
+    packed_script_args_len, plan_settlement, SettleInput, SettlementOutput, SettlementPlan,
+    SETTLE_MAX_ORDERS, XUDT_DATA_LEN,
 };
 pub use state::{
     decode_state, encode_state, find_pair, OrderbookState, TradingPair, FEE_RATE_DEFAULT_PERMILLE,
@@ -146,9 +155,7 @@ pub type FeeLockScript = CidScript;
 /// Kept so the contract `deposit` module re-export still resolves.
 pub const MIN_DEPOSIT_CAPACITY: u64 = 0;
 
-use cid_intention_filter::{
-    FILTER_ACCEPTED, FILTER_MALFORMED_DIGEST, FILTER_UNSUPPORTED_ASSET,
-};
+use cid_intention_filter::{FILTER_ACCEPTED, FILTER_MALFORMED_DIGEST, FILTER_UNSUPPORTED_ASSET};
 use cid_protocol::is_standard_xudt;
 
 /// Business classification for one Intention (no CID ownership check).

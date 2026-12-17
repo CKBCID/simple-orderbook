@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::payload::PayloadV0;
 use crate::price::{
     base_min_for_quote_min, decimals_of, net_after_fee, price_within_slippage,
-    quote_min_for_base_min, type_hash_of_target,
+    quote_min_for_base_min, type_hash_of_target, CKB_TYPE_HASH,
 };
 use crate::state::{find_pair, OrderbookState, TradingPair};
 
@@ -46,7 +46,7 @@ pub struct OpenOrder {
     pub capacity: u64,
     /// Packed type script bytes when the Intention locks xUDT; None for CKB.
     pub type_script: Option<Vec<u8>>,
-    /// Occupied capacity estimate for the live Intention cell.
+    /// Occupied capacity of the live Intention cell.
     pub occupied_capacity: u64,
 }
 
@@ -78,6 +78,81 @@ pub fn effective_order_time(order_time: u64, confirmation_block_number: u64) -> 
     }
 }
 
+/// Ask `a` is strictly better than ask `b`: lower price, then earlier time.
+pub fn ask_strictly_better(a: &OpenOrder, b: &OpenOrder) -> bool {
+    if a.payload.price != b.payload.price {
+        a.payload.price < b.payload.price
+    } else {
+        a.effective_time() < b.effective_time()
+    }
+}
+
+/// Bid `a` is strictly better than bid `b`: higher price, then earlier time.
+pub fn bid_strictly_better(a: &OpenOrder, b: &OpenOrder) -> bool {
+    if a.payload.price != b.payload.price {
+        a.payload.price > b.payload.price
+    } else {
+        a.effective_time() < b.effective_time()
+    }
+}
+
+/// Fee policy for one transaction: rate plus, per xUDT asset, whether the
+/// state cell can fund a fee cell (grill: otherwise the fee is not collected).
+#[derive(Clone, Debug)]
+pub struct FeePolicy {
+    pub rate_permille: u8,
+    pub xudt_collectable: Vec<([u8; 32], bool)>,
+}
+
+impl FeePolicy {
+    /// CKB fees always go into the state cell; xUDT fees need a funded cell.
+    pub fn collects(&self, asset: &[u8; 32]) -> bool {
+        if *asset == CKB_TYPE_HASH {
+            return true;
+        }
+        self.xudt_collectable
+            .iter()
+            .find(|(a, _)| a == asset)
+            .map(|(_, c)| *c)
+            .unwrap_or(false)
+    }
+}
+
+/// (ask, bid) pairs that must not fill, and everything that would make a
+/// worse order trade against a counterparty a blocked better order could
+/// have used (price-time priority inside the fed window).
+#[derive(Clone, Debug, Default)]
+pub struct Blocked {
+    pub pairs: Vec<(usize, usize)>,
+}
+
+impl Blocked {
+    pub fn contains(&self, ask: usize, bid: usize) -> bool {
+        self.pairs.iter().any(|p| *p == (ask, bid))
+    }
+
+    /// True when `(ask, bid)` would let a worse order trade against a
+    /// counterparty a blocked better order could still have used. A blocked
+    /// order that has since been filled out (`remaining == 0`) no longer
+    /// blocks anything: it will not carry a residual.
+    pub fn blocks(
+        &self,
+        orders: &[OpenOrder],
+        remaining: &[(usize, u128)],
+        ask: usize,
+        bid: usize,
+    ) -> bool {
+        self.pairs.iter().any(|&(sa, sb)| {
+            (remaining[sa].1 > 0
+                && ask_strictly_better(&orders[sa], &orders[ask])
+                && orders[bid].payload.price >= orders[sa].payload.price)
+                || (remaining[sb].1 > 0
+                    && bid_strictly_better(&orders[sb], &orders[bid])
+                    && orders[ask].payload.price <= orders[sb].payload.price)
+        })
+    }
+}
+
 /// One fill between two orders at a trade price.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatchFill {
@@ -105,10 +180,16 @@ pub struct MatchPlan {
 /// Match asks and bids inside `orders` for pairs listed in `state`.
 ///
 /// Price-time priority only among fed Intentions. Trade price = earlier order's
-/// limit; equal time → earlier `feed_seq`. Slippage judged on net after fees.
-/// Zero delivery after floor → bump to ≥1 min unit or skip.
-pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
-    let fee = state.fee_rate_permille;
+/// limit; equal time -> earlier `feed_seq`. Slippage judged on net after fees
+/// (gross when the fee is not collected). Zero delivery after floor -> bump to
+/// >= 1 min unit or skip. Pairs in `blocked` and their dependents never fill.
+pub fn match_window(
+    state: &OrderbookState,
+    orders: &[OpenOrder],
+    fees: &FeePolicy,
+    blocked: &Blocked,
+) -> MatchPlan {
+    let fee = fees.rate_permille;
     let mut remaining: Vec<(usize, u128)> = orders
         .iter()
         .enumerate()
@@ -116,11 +197,9 @@ pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
         .collect();
     let mut plan = MatchPlan::default();
 
-    // Collect valid (order_idx, side, pair_idx) 
     let mut asks: Vec<usize> = Vec::new();
     let mut bids: Vec<usize> = Vec::new();
     let mut pair_of: Vec<Option<usize>> = alloc::vec![None; orders.len()];
-    let mut side_of: Vec<Option<MatchSide>> = alloc::vec![None; orders.len()];
 
     for (i, order) in orders.iter().enumerate() {
         if order.amount_min == 0 || order.payload.price == 0 {
@@ -135,14 +214,13 @@ pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
             continue;
         };
         pair_of[i] = Some(pair_idx);
-        side_of[i] = Some(side);
         match side {
             MatchSide::SellBase => asks.push(i),
             MatchSide::BuyBase => bids.push(i),
         }
     }
 
-    // Sort asks: lower price first, then earlier time, then earlier feed
+    // Asks: lower price first, then earlier time, then earlier feed.
     asks.sort_by(|&a, &b| {
         let oa = &orders[a];
         let ob = &orders[b];
@@ -152,7 +230,7 @@ pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
             .then(oa.effective_time().cmp(&ob.effective_time()))
             .then(oa.feed_seq.cmp(&ob.feed_seq))
     });
-    // Sort bids: higher price first, then earlier time, then earlier feed
+    // Bids: higher price first, then earlier time, then earlier feed.
     bids.sort_by(|&a, &b| {
         let oa = &orders[a];
         let ob = &orders[b];
@@ -172,6 +250,9 @@ pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
             if pair_of[bi] != Some(ask_pair) {
                 continue;
             }
+            if blocked.contains(ai, bi) || blocked.blocks(orders, &remaining, ai, bi) {
+                continue;
+            }
             let ask_rem = remaining[ai].1;
             let bid_rem = remaining[bi].1;
             if ask_rem == 0 || bid_rem == 0 {
@@ -183,12 +264,12 @@ pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
             let b_dec = decimals_of(&pair.base);
             let q_dec = decimals_of(&pair.quote);
 
-            // Cross if bid.price >= ask.price
+            // Cross if bid.price >= ask.price.
             if bid.payload.price < ask.payload.price {
                 continue;
             }
 
-            // Trade price = earlier order's limit; equal time → earlier feed_seq
+            // Trade price = earlier order's limit; equal time -> earlier feed_seq.
             let trade_price = {
                 let at = ask.effective_time();
                 let bt = bid.effective_time();
@@ -199,27 +280,18 @@ pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
                 }
             };
 
-            // Ask sells base; bid pays quote. Determine max fill.
-            // ask_rem is base_min; bid_rem is quote_min
-            let _quote_for_ask =
-                match quote_min_for_base_min(ask_rem, trade_price, b_dec, q_dec) {
-                    Some(q) if q > 0 => q,
-                    _ => continue,
-                };
-            let base_for_bid =
-                match base_min_for_quote_min(bid_rem, trade_price, b_dec, q_dec) {
-                    Some(b) if b > 0 => b,
-                    _ => continue,
-                };
+            let base_for_bid = match base_min_for_quote_min(bid_rem, trade_price, b_dec, q_dec) {
+                Some(b) if b > 0 => b,
+                _ => continue,
+            };
 
             let mut base_amt = ask_rem.min(base_for_bid);
-            let mut quote_amt =
-                match quote_min_for_base_min(base_amt, trade_price, b_dec, q_dec) {
-                    Some(q) => q,
-                    None => continue,
-                };
+            let mut quote_amt = match quote_min_for_base_min(base_amt, trade_price, b_dec, q_dec) {
+                Some(q) => q,
+                None => continue,
+            };
             if quote_amt > bid_rem {
-                // shrink base to what bid can pay
+                // Shrink base to what the bid can pay.
                 base_amt = match base_min_for_quote_min(bid_rem, trade_price, b_dec, q_dec) {
                     Some(b) => b,
                     None => continue,
@@ -230,23 +302,17 @@ pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
                 };
             }
 
-            // Rounding dust (grill): leftover *current* asset that cannot buy one more
-            // target min unit goes to the counterparty. When the bid is the binding
-            // limit (cannot fund base_amt+1), any unused bid quote is included in
-            // quote_amount delivered to the ask — not left on the bid residual.
-            let next_needs = quote_min_for_base_min(
-                base_amt.saturating_add(1),
-                trade_price,
-                b_dec,
-                q_dec,
-            );
-            let bid_binding = base_amt > 0
-                && next_needs.map(|q| q > bid_rem).unwrap_or(true);
+            // Rounding dust (grill): leftover current asset that cannot buy one
+            // more target min unit goes to the counterparty. When the bid is the
+            // binding limit, any unused bid quote is delivered to the ask.
+            let next_needs =
+                quote_min_for_base_min(base_amt.saturating_add(1), trade_price, b_dec, q_dec);
+            let bid_binding = base_amt > 0 && next_needs.map(|q| q > bid_rem).unwrap_or(true);
             if bid_binding && quote_amt < bid_rem {
                 quote_amt = bid_rem;
             }
 
-            // Zero-delivery bump: ensure both sides deliver ≥ 1 min unit
+            // Zero-delivery bump: both sides must deliver >= 1 min unit.
             if base_amt == 0 || quote_amt == 0 {
                 let bumped_base = base_amt.max(1);
                 let bumped_quote =
@@ -261,29 +327,44 @@ pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
                 quote_amt = bumped_quote;
             }
 
-            // Slippage on net after fees
-            // Ask gives base, receives quote net
-            let ask_expected_quote =
+            // Slippage on net after fees; gross when that side's fee is not collected.
+            let ask_fee_collected = fees.collects(&ask.current_asset);
+            let bid_fee_collected = fees.collects(&bid.current_asset);
+
+            let ask_expected_gross =
                 match quote_min_for_base_min(base_amt, ask.payload.price, b_dec, q_dec) {
-                    Some(q) => net_after_fee(q, fee),
+                    Some(q) => q,
                     None => continue,
                 };
-            let ask_actual_net = net_after_fee(quote_amt, fee);
-            if !price_within_slippage(ask_expected_quote, ask_actual_net, ask.payload.slippage_bps)
-            {
-                continue;
-            }
-            // Bid gives quote, receives base net
-            let bid_expected_base = net_after_fee(
-                base_min_for_quote_min(quote_amt, bid.payload.price, b_dec, q_dec).unwrap_or(0),
-                fee,
-            );
-            let bid_actual_net = net_after_fee(base_amt, fee);
-            if !price_within_slippage(bid_expected_base, bid_actual_net, bid.payload.slippage_bps) {
+            let (ask_expected, ask_actual) = if bid_fee_collected {
+                (
+                    net_after_fee(ask_expected_gross, fee),
+                    net_after_fee(quote_amt, fee),
+                )
+            } else {
+                (ask_expected_gross, quote_amt)
+            };
+            if !price_within_slippage(ask_expected, ask_actual, ask.payload.slippage_bps) {
                 continue;
             }
 
-            // Commit fill
+            let bid_expected_gross =
+                match base_min_for_quote_min(quote_amt, bid.payload.price, b_dec, q_dec) {
+                    Some(b) => b,
+                    None => continue,
+                };
+            let (bid_expected, bid_actual) = if ask_fee_collected {
+                (
+                    net_after_fee(bid_expected_gross, fee),
+                    net_after_fee(base_amt, fee),
+                )
+            } else {
+                (bid_expected_gross, base_amt)
+            };
+            if !price_within_slippage(bid_expected, bid_actual, bid.payload.slippage_bps) {
+                continue;
+            }
+
             remaining[ai].1 -= base_amt;
             remaining[bi].1 -= quote_amt;
             plan.fills.push(MatchFill {
@@ -306,9 +387,9 @@ pub fn match_window(state: &OrderbookState, orders: &[OpenOrder]) -> MatchPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::payload::{TargetAsset, PayloadV0};
-    use crate::price::{CKB_TYPE_HASH, PRICE_SCALE};
-    use crate::state::{OrderbookState, TradingPair};
+    use crate::payload::{PayloadV0, TargetAsset};
+    use crate::price::PRICE_SCALE;
+    use crate::state::TradingPair;
     use cid_protocol::Script;
 
     fn state_ckb_xudt() -> OrderbookState {
@@ -324,6 +405,13 @@ mod tests {
                 quote: [0xDD; 32],
             }],
             fee_rate_permille: 3,
+        }
+    }
+
+    fn fees_collecting() -> FeePolicy {
+        FeePolicy {
+            rate_permille: 3,
+            xudt_collectable: alloc::vec![([0xDD; 32], true)],
         }
     }
 
@@ -347,7 +435,7 @@ mod tests {
                 version: 0,
                 target,
                 price,
-                slippage_bps: 10_000, // allow any for unit test
+                slippage_bps: 10_000,
                 residual_seq: 0,
                 order_time: time,
             },
@@ -356,7 +444,7 @@ mod tests {
             confirmation_block_number: time,
             feed_seq: feed,
             lock_args: alloc::vec![],
-            user_lock: cid_protocol::Script {
+            user_lock: Script {
                 code_hash: [0u8; 32],
                 hash_type: 1,
                 args: alloc::vec![],
@@ -370,12 +458,11 @@ mod tests {
     #[test]
     fn matches_crossing_orders_at_earlier_price() {
         let st = state_ckb_xudt();
-        // Ask at 2.0, Bid at 3.0 → trade at ask's 2.0 (ask earlier)
         let orders = alloc::vec![
-            order(0, true, 2 * PRICE_SCALE, 100_000_000, 10, 0), // sell 1 CKB
-            order(1, false, 3 * PRICE_SCALE, 2_000_000_000_000_000_000, 20, 1), // buy with 2 xUDT
+            order(0, true, 2 * PRICE_SCALE, 100_000_000, 10, 0),
+            order(1, false, 3 * PRICE_SCALE, 2_000_000_000_000_000_000, 20, 1),
         ];
-        let plan = match_window(&st, &orders);
+        let plan = match_window(&st, &orders, &fees_collecting(), &Blocked::default());
         assert_eq!(plan.fills.len(), 1);
         let f = &plan.fills[0];
         assert_eq!(f.trade_price, 2 * PRICE_SCALE);
@@ -389,12 +476,11 @@ mod tests {
     fn equal_time_uses_feed_seq_for_price() {
         let st = state_ckb_xudt();
         let orders = alloc::vec![
-            order(0, true, 2 * PRICE_SCALE, 100_000_000, 10, 1), // ask fed second
-            order(1, false, 3 * PRICE_SCALE, 3_000_000_000_000_000_000, 10, 0), // bid fed first
+            order(0, true, 2 * PRICE_SCALE, 100_000_000, 10, 1),
+            order(1, false, 3 * PRICE_SCALE, 3_000_000_000_000_000_000, 10, 0),
         ];
-        let plan = match_window(&st, &orders);
+        let plan = match_window(&st, &orders, &fees_collecting(), &Blocked::default());
         assert_eq!(plan.fills.len(), 1);
-        // bid earlier feed → trade at bid price 3.0
         assert_eq!(plan.fills[0].trade_price, 3 * PRICE_SCALE);
     }
 
@@ -405,34 +491,31 @@ mod tests {
             order(0, true, 5 * PRICE_SCALE, 100_000_000, 10, 0),
             order(1, false, 2 * PRICE_SCALE, 2_000_000_000_000_000_000, 10, 1),
         ];
-        assert!(match_window(&st, &orders).fills.is_empty());
+        assert!(
+            match_window(&st, &orders, &fees_collecting(), &Blocked::default())
+                .fills
+                .is_empty()
+        );
     }
 
     #[test]
     fn settlement_reconciles_fees_and_residuals() {
-        use crate::price::{apply_fee_permille, net_after_fee};
+        use crate::price::apply_fee_permille;
         let st = state_ckb_xudt();
-        // Partial: ask 2 CKB, bid pays for 1 CKB at price 1.0
         let orders = alloc::vec![
             order(0, true, PRICE_SCALE, 200_000_000, 5, 0),
             order(1, false, PRICE_SCALE, 1_000_000_000_000_000_000, 6, 1),
         ];
-        let plan = match_window(&st, &orders);
+        let plan = match_window(&st, &orders, &fees_collecting(), &Blocked::default());
         assert_eq!(plan.fills.len(), 1);
         let f = &plan.fills[0];
         assert_eq!(f.base_amount, 100_000_000);
         assert_eq!(f.quote_amount, 1_000_000_000_000_000_000);
-        // Fees on each side's outflow
-        let ask_fee = apply_fee_permille(f.base_amount, 3);
-        let bid_fee = apply_fee_permille(f.quote_amount, 3);
-        assert_eq!(ask_fee, 300_000); // 0.003 CKB in shannons
-        assert_eq!(bid_fee, 3_000_000_000_000_000);
-        assert_eq!(net_after_fee(f.quote_amount, 3), f.quote_amount - bid_fee);
-        // Residuals
+        assert_eq!(apply_fee_permille(f.base_amount, 3), 300_000);
+        assert_eq!(apply_fee_permille(f.quote_amount, 3), 3_000_000_000_000_000);
         assert_eq!(f.ask_residual_seq, 1);
         assert_eq!(f.bid_residual_seq, 1);
         assert_eq!(f.ask_order_time, 5);
-        // Ask remaining 1 CKB would stay as residual Intention
         assert_eq!(orders[0].amount_min - f.base_amount, 100_000_000);
     }
 
@@ -444,9 +527,78 @@ mod tests {
             order(1, false, PRICE_SCALE, 1_000_000_000_000_000_000, 20, 1),
             order(2, false, PRICE_SCALE, 1_000_000_000_000_000_000, 30, 2),
         ];
-        let plan = match_window(&st, &orders);
+        let plan = match_window(&st, &orders, &fees_collecting(), &Blocked::default());
         assert!(plan.fills.len() >= 2, "fills={}", plan.fills.len());
         assert!(plan.fills.iter().all(|f| f.ask_residual_seq == 1));
     }
 
+    #[test]
+    fn blocked_pair_also_blocks_worse_order_with_same_counterparty() {
+        let st = state_ckb_xudt();
+        let orders = alloc::vec![
+            order(0, true, 2 * PRICE_SCALE, 100_000_000, 10, 0), // better ask
+            order(1, true, 3 * PRICE_SCALE, 100_000_000, 20, 1), // worse ask
+            order(2, false, 4 * PRICE_SCALE, 5_000_000_000_000_000_000, 30, 2),
+        ];
+        let open = match_window(&st, &orders, &fees_collecting(), &Blocked::default());
+        assert_eq!(open.fills.len(), 2);
+
+        let mut blocked = Blocked::default();
+        blocked.pairs.push((0, 2));
+        let plan = match_window(&st, &orders, &fees_collecting(), &blocked);
+        assert!(
+            plan.fills.is_empty(),
+            "worse ask must not fill against a counterparty the better ask could have used"
+        );
+    }
+
+    #[test]
+    fn blocked_pair_stops_blocking_once_better_order_is_filled_out() {
+        let st = state_ckb_xudt();
+        let orders = alloc::vec![
+            order(0, true, 2 * PRICE_SCALE, 100_000_000, 10, 0), // better ask
+            order(1, true, 3 * PRICE_SCALE, 100_000_000, 20, 1), // worse ask
+            order(2, false, 4 * PRICE_SCALE, 5_000_000_000_000_000_000, 30, 2),
+            order(3, false, 5 * PRICE_SCALE, 2_000_000_000_000_000_000, 40, 3), // fills ask 0 out
+        ];
+        let mut blocked = Blocked::default();
+        blocked.pairs.push((0, 2));
+        let plan = match_window(&st, &orders, &fees_collecting(), &blocked);
+        let pairs: Vec<(usize, usize)> = plan
+            .fills
+            .iter()
+            .map(|f| (f.ask_index, f.bid_index))
+            .collect();
+        assert_eq!(pairs, alloc::vec![(0, 3), (1, 2)]);
+    }
+
+    #[test]
+    fn unsupported_pair_never_fills() {
+        let mut st = state_ckb_xudt();
+        st.pairs.clear();
+        let orders = alloc::vec![
+            order(0, true, PRICE_SCALE, 100_000_000, 10, 0),
+            order(1, false, PRICE_SCALE, 1_000_000_000_000_000_000, 20, 1),
+        ];
+        assert!(
+            match_window(&st, &orders, &fees_collecting(), &Blocked::default())
+                .fills
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn dusty_bid_cannot_fill_and_better_bid_is_unaffected() {
+        let st = state_ckb_xudt();
+        // 1 xUDT min unit cannot buy 1 shannon at price 1.0.
+        let orders = alloc::vec![
+            order(0, true, PRICE_SCALE, 100_000_000, 10, 0),
+            order(1, false, PRICE_SCALE, 1, 20, 1),
+        ];
+        assert!(
+            match_window(&st, &orders, &fees_collecting(), &Blocked::default())
+                .fills
+                .is_empty()
+        );
+    }
 }
