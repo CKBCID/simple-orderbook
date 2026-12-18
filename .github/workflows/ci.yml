@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv64imac-unknown-none-elf
+          components: rustfmt, clippy
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang-18 libssl-dev pkg-config
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check bundled xUDT binary
+        run: echo 'e9b92e5783f692f6ee99ca20eeda5f3da282e0f4010eb4fbd3db4e3058239349  tests/binaries/xudt' | sha256sum --check
+
+      - name: Host policy tests
+        run: cargo test --locked
+
+      # The e2e suite loads build/release/simple_orderbook from disk, so the
+      # RISC-V guest has to be built before it runs.
+      - name: Build RISC-V contract
+        run: make -C contracts/simple_orderbook build CLANG=clang-18 CARGO_ARGS=--locked
+
+      - name: Guest-level e2e tests
+        run: cargo test --locked -p simple-orderbook-tests
+
+      # `--no-deps` is required: the policy crate is a workspace path
+      # dependency and carries pre-existing warnings, so it must not be linted
+      # under `-D warnings` here.
+      - name: Lint e2e crate
+        run: cargo clippy --locked --no-deps -p simple-orderbook-tests --all-targets -- -D warnings
