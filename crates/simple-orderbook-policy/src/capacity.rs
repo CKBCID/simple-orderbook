@@ -76,9 +76,13 @@ pub fn settle_order_capacity(o: &OrderCapacity) -> OrderCapacityResult {
         };
     }
     if spare >= o.residual_need {
+        // The residual holds exactly `occupied + left`. Every shannon above
+        // that is freed capacity (the CKB fee) and belongs to the state cell:
+        // on chain a CKB output's amount is `capacity - occupied`, so a larger
+        // residual would exceed the planned `amount_min` and fail Verify.
         OrderCapacityResult {
-            residual_capacity: spare,
-            excess_to_state: 0,
+            residual_capacity: o.residual_need,
+            excess_to_state: spare - o.residual_need,
             subsidy_from_state: short,
         }
     } else {
@@ -187,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn ckb_partial_fill_keeps_own_capacity_in_residual() {
+    fn ckb_partial_fill_residual_keeps_only_its_need() {
         let r = settle_order_capacity(&OrderCapacity {
             capacity: 200,
             own_xudt_receipts: 20,
@@ -199,7 +203,27 @@ mod tests {
         assert_eq!(
             r,
             OrderCapacityResult {
-                residual_capacity: 130,
+                residual_capacity: 90,
+                excess_to_state: 40,
+                subsidy_from_state: 0
+            }
+        );
+    }
+
+    #[test]
+    fn ckb_partial_fill_without_surplus_sends_nothing_to_state() {
+        let r = settle_order_capacity(&OrderCapacity {
+            capacity: 160,
+            own_xudt_receipts: 20,
+            ckb_payments: 50,
+            has_residual: true,
+            residual_from_state: false,
+            residual_need: 90,
+        });
+        assert_eq!(
+            r,
+            OrderCapacityResult {
+                residual_capacity: 90,
                 excess_to_state: 0,
                 subsidy_from_state: 0
             }

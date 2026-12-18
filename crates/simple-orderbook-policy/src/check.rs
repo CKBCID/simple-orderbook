@@ -360,6 +360,45 @@ mod tests {
         }
     }
 
+    /// The same view with **real** occupied capacities.
+    ///
+    /// `verify.rs` derives a CKB output's amount as `capacity - occupied`, so
+    /// the fabricated `occupied = capacity - amount_min` in `view_from_plan`
+    /// can never expose a capacity-accounting bug in the planner.
+    fn strict_view_from_plan(input: &SettleInput, plan: &SettlementPlan) -> SettlementView {
+        let mut view = view_from_plan(input, plan);
+        for (expected, output) in plan.outputs[1..].iter().zip(view.outputs.iter_mut()) {
+            match expected {
+                SettlementOutput::Payment {
+                    user_lock,
+                    asset,
+                    type_script,
+                    ..
+                } => {
+                    output.occupied = occupied_capacity_shannons(
+                        user_lock.args.len(),
+                        type_args_len(type_script),
+                        data_len_of(asset),
+                    );
+                }
+                SettlementOutput::Residual {
+                    from_index,
+                    lock_args,
+                    asset,
+                    ..
+                } => {
+                    output.occupied = occupied_capacity_shannons(
+                        lock_args.len(),
+                        type_args_len(&input.orders[*from_index].type_script),
+                        data_len_of(asset),
+                    );
+                }
+                SettlementOutput::XudtFee { .. } | SettlementOutput::ProcessRecreate { .. } => {}
+            }
+        }
+        view
+    }
+
     fn full_fill_view() -> SettlementView {
         let input = settle_input(
             alloc::vec![
@@ -388,6 +427,59 @@ mod tests {
     fn canonical_settlement_passes() {
         assert_eq!(check_settlement(&full_fill_view()), Ok(()));
         assert_eq!(check_settlement(&partial_view()), Ok(()));
+    }
+
+    #[test]
+    fn ckb_residual_holds_exactly_its_remaining_amount() {
+        // A large CKB ask partially filled: the freed CKB fee (360 CKB at 3‰)
+        // exceeds the occupied capacity the ask still has to fund (123 CKB
+        // xUDT receipt cell + 42 CKB payment cell), so the residual must be
+        // exactly `occupied + left` and the surplus must reach the state cell.
+        // `view_from_plan` fabricates `occupied`, so only the strict view can
+        // catch a residual that carries the surplus.
+        //
+        // Price 1e3 (1e-5 display) keeps the xUDT leg inside u64:
+        // quote_min = base_min * price * 10^(18-8) / 10^8 = base_min * price * 100.
+        const PRICE: u128 = 1_000;
+        const ASK_BASE: u128 = 200_000 * CKB;
+        const FILL_BASE: u128 = 120_000 * CKB;
+        let input = settle_input(
+            alloc::vec![
+                order(true, PRICE, ASK_BASE, 10, 0),
+                order(false, PRICE, FILL_BASE * PRICE * 100, 20, 1),
+            ],
+            50_000_0000_0000,
+        );
+        let plan = plan_settlement(&input).expect("plan");
+        let (from_index, lock_args, amount_min, capacity) = plan
+            .outputs
+            .iter()
+            .find_map(|o| match o {
+                SettlementOutput::Residual {
+                    from_index,
+                    lock_args,
+                    amount_min,
+                    asset,
+                    capacity,
+                    ..
+                } if *asset == CKB_TYPE_HASH => Some((from_index, lock_args, amount_min, capacity)),
+                _ => None,
+            })
+            .expect("CKB residual output");
+        let occupied = occupied_capacity_shannons(
+            lock_args.len(),
+            type_args_len(&input.orders[*from_index].type_script),
+            0,
+        );
+        assert_eq!(
+            capacity - occupied,
+            u64::try_from(*amount_min).expect("fits u64"),
+            "a CKB residual must hold exactly its remaining amount"
+        );
+        assert_eq!(
+            check_settlement(&strict_view_from_plan(&input, &plan)),
+            Ok(())
+        );
     }
 
     #[test]

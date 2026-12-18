@@ -117,9 +117,13 @@ the sequencer can pass stdout through unchanged.
 - Locates the live Process state cell via host indexer search (TYPE_ID prefix
   matched to Intention `process_type_hash`). Intention inputs are loaded live;
   a failed lookup aborts the round.
-- The scaffold leaves `cell_deps` empty and charges the Process cell for the
-  serialized transaction it returns. The host may merge `cell_deps` for CID,
-  Process, and any xUDT before submission.
+- The scaffold leaves `cell_deps` and `header_deps` empty and charges the
+  Process cell for the serialized transaction it returns. The host may merge
+  `cell_deps` for CID, Process, and any xUDT before submission, and **must**
+  add the creating-block hash of every spent Intention input to `header_deps`:
+  Verify reads a first order's confirmation height with
+  `load_header(index, Source::Input)`, which only resolves when that block
+  hash is in `header_deps` (otherwise `ReadFailed`).
 - After merging, the host recalculates the fee from the final transaction size.
   It may reduce the recreated Process cell’s capacity by **only the shortfall**
   between that fee and the existing Process debit. Repeating this check on the
