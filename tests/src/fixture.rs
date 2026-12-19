@@ -26,9 +26,9 @@ use ckb_cinnabar_calculator::{
     TYPE_ID_CODE_HASH,
 };
 use simple_orderbook_policy::{
-    encode_payload_v0, encode_state, encode_xudt_amount, occupied_capacity_shannons,
+    decode_state, encode_payload_v0, encode_state, encode_xudt_amount, occupied_capacity_shannons,
     packed_script_args_len, OrderbookState, PayloadV0, ProcessLockArgs, TargetAsset, TradingPair,
-    CKB_TYPE_HASH, PRICE_SCALE,
+    CKB_TYPE_HASH, PRICE_SCALE, XUDT_DATA_LEN,
 };
 
 /// Guest binary name (`build/release/<name>`).
@@ -208,6 +208,46 @@ impl Scenario {
             ask,
             bid,
         }
+    }
+
+    /// Occupied capacity of the Process state cell — the same number the
+    /// guest computes before it plans a settlement.
+    pub fn state_occupied(&self) -> u64 {
+        let type_args =
+            packed_script_args_len(self.process_type.as_slice()).expect("packed TYPE_ID script");
+        occupied_capacity_shannons(
+            self.process_lock.args().raw_data().len(),
+            Some(type_args),
+            self.state_cell.data.len(),
+        )
+    }
+
+    /// Occupied capacity of the xUDT fee cell this state would create.
+    pub fn xudt_fee_cell_occupied(&self) -> u64 {
+        let state = decode_state(&self.state_cell.data).expect("state cell data");
+        let type_args =
+            packed_script_args_len(self.xudt_type.as_slice()).expect("packed xUDT type script");
+        occupied_capacity_shannons(
+            state.xudt_fee_lock.args.len(),
+            Some(type_args),
+            XUDT_DATA_LEN,
+        )
+    }
+
+    /// Same scenario with the Process state cell funded to exactly
+    /// `occupied + headroom` free capacity.
+    pub fn with_state_headroom(mut self, headroom: u64) -> Self {
+        let capacity = self.state_occupied() + headroom;
+        self.state_cell = CellOutputEx::new(
+            self.state_cell
+                .output
+                .clone()
+                .as_builder()
+                .capacity(capacity)
+                .build(),
+            self.state_cell.data.clone(),
+        );
+        self
     }
 
     /// Feed order for `Process.handle`: ask first, then bid.

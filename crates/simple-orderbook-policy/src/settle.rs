@@ -4,6 +4,11 @@
 //! capacity, miner fee). On-chain Verify re-runs it and compares every output
 //! (see `check`), so the planner and the chain rules cannot drift apart.
 //!
+//! Only the capacities the plan emits read the miner fee. Which fills match
+//! and which xUDT fee cells exist is decided against the constant
+//! [`crate::MINER_FEE_RESERVE`], so the shape of a settlement never depends
+//! on the fee the transaction happens to pay.
+//!
 //! Capacity rules follow grill Spec section 5:
 //! - payment / residual cells are funded from the relevant spent Intention
 //!   first, the state cell covers shortfalls;
@@ -21,6 +26,7 @@ use crate::match_engine::{match_window, Blocked, FeePolicy, MatchFill, OpenOrder
 use crate::payload::encode_payload_v0;
 use crate::price::{apply_fee_permille, net_after_fee, type_hash_of_target, CKB_TYPE_HASH};
 use crate::state::{find_pair, OrderbookState};
+use crate::MINER_FEE_RESERVE;
 
 /// Maximum Intentions one settlement transaction may spend.
 /// Must match `batch`'s `max_intentions` and the contract's `BATCH_MAX`.
@@ -201,10 +207,13 @@ pub fn plan_settlement(input: &SettleInput) -> Option<SettlementPlan> {
         return None;
     }
 
+    // Budget for xUDT fee cells. Read against the reserve, never the fee the
+    // transaction pays: a fee cell that fits at one fee and not at the other
+    // would flip the shape on every fixed-point pass.
     let state_free = input
         .process_capacity
         .checked_sub(input.process_occupied)?
-        .checked_sub(input.miner_fee)?;
+        .checked_sub(MINER_FEE_RESERVE)?;
     let fees = decide_fee_policy(&input.state, &eligible, state_free);
 
     // Capacity shortfall never lets a worse order trade in place of a better
@@ -470,6 +479,20 @@ fn build_plan(
         });
     }
 
+    // Which fills the state cell can fund is decided against the reserve, so
+    // the blocking loop above never depends on the fee either.
+    let state_out_at_reserve = state_balance(
+        input.process_capacity,
+        MINER_FEE_RESERVE,
+        total_subsidy,
+        fee_cell_caps,
+        total_excess,
+    )?;
+    if state_out_at_reserve < input.process_occupied {
+        return None;
+    }
+    // The emitted recreate is sized with the fee this plan charges, and may
+    // never fall below its occupied capacity.
     let state_out = state_balance(
         input.process_capacity,
         input.miner_fee,
@@ -752,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_when_process_cannot_fund_miner_fee() {
+    fn skips_when_process_cannot_fund_the_fee_reserve() {
         let mut input = settle_input(
             alloc::vec![
                 order(true, PRICE_SCALE, CKB, 10, 0),
@@ -823,8 +846,8 @@ mod tests {
             ],
             1_0000_0000,
         );
-        // Just enough for the miner fee, nothing for an xUDT fee cell.
-        input.process_capacity = input.process_occupied + input.miner_fee;
+        // Just enough for the fee reserve, nothing for an xUDT fee cell.
+        input.process_capacity = input.process_occupied + MINER_FEE_RESERVE;
         let plan = plan_settlement(&input).expect("plan");
         assert!(plan.xudt_fees.is_empty());
         assert!(!plan
@@ -870,7 +893,8 @@ mod tests {
         assert!(both_fills_drawdown > 0);
 
         let mut tight = settle_input(orders, 0);
-        tight.process_capacity = tight.process_occupied + tight.miner_fee + both_fills_drawdown - 1;
+        tight.process_capacity =
+            tight.process_occupied + MINER_FEE_RESERVE + both_fills_drawdown - 1;
         let plan = plan_settlement(&tight).expect("tight plan");
         assert_eq!(plan.fills.len(), 1, "lowest-priority fill is dropped");
         assert_eq!((plan.fills[0].ask_index, plan.fills[0].bid_index), (0, 2));

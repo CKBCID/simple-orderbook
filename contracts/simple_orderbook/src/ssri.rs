@@ -249,9 +249,11 @@ pub fn assemble_handler(
         .ok_or(ProcessError::ReadFailed)?;
     let orders: Vec<_> = live.iter().map(|l| l.open.clone()).collect();
 
-    // Miner fee depends on the transaction length, which depends on the plan;
-    // capacity is fixed-width, so once the plan stops changing the length is
-    // stable. Iterate to the fixed point, skip the round if it never settles.
+    // Miner fee depends on the transaction length, which depends on the plan.
+    // The plan's shape never reads the fee (it is decided against
+    // `MINER_FEE_RESERVE`) and capacities are fixed-width, so the second pass
+    // already builds the final transaction: this converges in at most two
+    // passes, and the round is skipped only when no plan exists at all.
     let mut miner_fee = fee_from_tx_molecule_len(INITIAL_TX_LEN);
     for _ in 0..MAX_FEE_PASSES {
         let input = SettleInput {

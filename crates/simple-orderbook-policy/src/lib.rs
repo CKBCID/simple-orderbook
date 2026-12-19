@@ -54,6 +54,25 @@ pub fn fee_from_tx_molecule_len(molecule_len: u64) -> u64 {
     weight.saturating_mul(FEE_RATE) / 1000
 }
 
+/// Fee-independent reserve every settlement **shape** decision is taken
+/// against.
+///
+/// The miner fee depends on the transaction length, and the length depends on
+/// the shape (an xUDT fee cell, one more matched fill). A shape decision that
+/// reads the fee can therefore flip with it: a guest iterating towards a
+/// self-consistent fee never settles and skips the round forever on unchanged
+/// inputs, and a host that tops the state debit up after merging deps would
+/// verify against a different shape. Deciding against a constant bound makes
+/// the shape a pure function of the state cell and the Intentions, so the
+/// iteration converges and on-chain Verify re-plans the same shape whatever
+/// fee the transaction actually pays.
+///
+/// CKB caps a transaction at `MAX_BLOCK_BYTES` (597_000) bytes and
+/// [`fee_from_tx_molecule_len`] charges `len + 4` shannons, so no settlement
+/// — including one whose host merged cell deps and header deps — can owe more
+/// than 597_004 shannons.
+pub const MINER_FEE_RESERVE: u64 = 600_000;
+
 /// Beneficiary / lock `hash_type` values CKB recognizes.
 #[inline]
 pub fn is_supported_script_hash_type(hash_type: u8) -> bool {

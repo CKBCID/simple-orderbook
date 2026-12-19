@@ -27,7 +27,7 @@ use ckb_cinnabar_calculator::{
 };
 use simple_orderbook_policy::{decode_state, fee_from_tx_molecule_len, parse_xudt_amount};
 
-use crate::fixture::{Scenario, BID_AMOUNT, GUEST_CONTRACT, XUDT_CONTRACT};
+use crate::fixture::{Scenario, BID_AMOUNT, CKB, GUEST_CONTRACT, XUDT_CONTRACT};
 
 /// Cycle budget for one simulated transaction.
 const MAX_CYCLES: u64 = 100_000_000;
@@ -421,6 +421,44 @@ fn verify_requires_confirmation_height_header() {
 
     let err = verify(&rpc, skeleton).expect_err("first orders need their confirming header");
     assert_eq!(exit(err), ERROR_READ_FAILED);
+}
+
+/// O3 regression: a state cell whose free headroom sits between the miner fee
+/// of the settlement **without** the xUDT fee cell and the fee **with** it used
+/// to flip between the two shapes on every fixed-point pass. `Process.assemble`
+/// then ran out of passes and returned an empty transaction, so the same two
+/// Intentions were skipped on every round — permanently stuck, because nothing
+/// about the inputs ever changes.
+#[test]
+fn assemble_settles_when_headroom_sits_between_the_two_shape_fees() {
+    // Shape A: the state cell cannot fund an xUDT fee cell.
+    let lean = Scenario::build().with_state_headroom(CKB);
+    let lean_tx = assemble(&lean, &lean.feed()).expect("a lean state cell still settles");
+    let fee_without_fee_cell = fee_from_tx_molecule_len(lean_tx.as_molecule_bytes().len() as u64);
+
+    // Shape B: the state cell funds the xUDT fee cell.
+    let roomy = Scenario::build();
+    let roomy_tx = assemble(&roomy, &roomy.feed()).expect("a roomy state cell settles");
+    let fee_with_fee_cell = fee_from_tx_molecule_len(roomy_tx.as_molecule_bytes().len() as u64);
+    assert!(
+        fee_with_fee_cell > fee_without_fee_cell,
+        "the xUDT fee cell must lengthen the transaction"
+    );
+
+    // Exactly the flipping window: the fee cell fits at the smaller fee and
+    // does not fit at the larger one.
+    let narrow = Scenario::build()
+        .with_state_headroom(roomy.xudt_fee_cell_occupied() + fee_without_fee_cell);
+    println!("[e2e] fee-cell window: {fee_without_fee_cell} .. {fee_with_fee_cell} shannons");
+    let assembled = assemble(&narrow, &narrow.feed())
+        .expect("a state cell inside the fee-cell window must still settle");
+
+    // ... and the round must survive host finalization and verify on chain.
+    let rpc = narrow.seed_rpc();
+    let mut skeleton = skeleton_from(&narrow, &assembled);
+    attach_deps(&narrow, &rpc, &mut skeleton);
+    top_up_state_fee(&mut skeleton);
+    verify(&rpc, skeleton).expect("window settlement must verify");
 }
 
 #[test]
