@@ -2,7 +2,7 @@
 name = "simple-orderbook-policy"
 version = "0.1.0"
 edition = "2021"
-description = "Process-owned policy shared by on-chain Verify and SSRI handlers"
+description = "Orderbook Process policy: payload, matching, settlement"
 publish = false
 
 [lib]
@@ -12,3 +12,5 @@ name = "simple_orderbook_policy"
 [dependencies]
 cid-protocol = { workspace = true }
 cid-intention-filter = { workspace = true }
+serde = { workspace = true }
+serde_molecule = { workspace = true }

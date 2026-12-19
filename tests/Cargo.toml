@@ -1,0 +1,16 @@
+[package]
+name = "simple-orderbook-tests"
+version = "0.1.0"
+edition = "2021"
+description = "Guest-level assemble -> Verify end-to-end tests for the orderbook Process"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+cid-protocol = { workspace = true }
+cid-intention-filter = { workspace = true }
+cid-process-executor = { workspace = true }
+simple-orderbook-policy = { path = "../crates/simple-orderbook-policy" }
+ckb-cinnabar-calculator = { workspace = true }

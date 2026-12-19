@@ -19,7 +19,9 @@ This tree was scaffolded by `cid process new` from the generic example Process i
 | `contracts/simple_orderbook/src/host.rs` | SSRI host-query SDK (`find_cell_by_out_point`, tip helpers, …) |
 | `contracts/simple_orderbook/src/deposit.rs` | Re-export of Process deposit minimum |
 | `crates/simple-orderbook-policy/` | Process-owned policy shared by handle / assemble / Verify |
-| `Cargo.toml` | Workspace; pins `cid-protocol` + `cid-intention-filter` from the dispatcher git rev |
+| `tests/` | Guest-level `assemble` → Verify e2e (offline SSRI executor + CKB-VM simulator) |
+| `tests/binaries/xudt` | Official xUDT RISC-V binary used as the type script in those tests |
+| `Cargo.toml` | Workspace; pins `cid-protocol` / `cid-intention-filter` / `cid-process-executor` from the dispatcher git rev |
 
 Workspace `default-members` is host-only (`simple-orderbook-policy`) so plain
 `cargo test` does not try to link the RISC-V contract on the host.
@@ -55,11 +57,17 @@ the sequencer can pass stdout through unchanged.
 
 ### `Process.init_state`
 
-- **stdin:** `instance_salt` (opaque bytes; may be empty)
+- **stdin:** a canonically encoded `OrderbookState` table
+  (`timeout_blocks`, `xudt_fee_lock`, `pairs`, `fee_rate_permille`) — accepted
+  only when it round-trips byte-for-byte. Anything else (including empty stdin
+  and a bare `instance_salt`) falls back to the default state.
 - **stdout:** initial Process **state cell data only** (no lock/type)
-- **Default:** empty data. Replace this when the Process needs a non-empty
-  initial state. `cid process state create` runs this method in an embedded CKB-VM
-  and writes the returned bytes as the state cell's data.
+- **Default state:** `timeout_blocks = 25` (~5 min), **no trading pairs**,
+  `fee_rate_permille = 3`. With no pairs nothing settles, so configure the state
+  cell before expecting any match. `cid process state create` runs this method in
+  an embedded CKB-VM and writes the returned bytes as the state cell's data.
+- `timeout_blocks` is the **first** field because the CID lock reads it from the
+  state cell in a cell dep on `timeout_burn`.
 
 ### `Process.new_context`
 
@@ -80,19 +88,28 @@ the sequencer can pass stdout through unchanged.
 
 ### `Process.handle`
 
-- **stdin:** serde_molecule `HandleRequest` table
-  (`context: Bytes` + `intentions: dynvec` of `IntentionCell`)
+- **argv:** `argv[1]` = current context bytes (hex), `argv[2]` = serde_molecule
+  `IntentionList` (hex) — a single-field table wrapping a dynvec of
+  `IntentionCell`. Parameters are hex-encoded because Molecule bytes contain
+  `0x00`. The legacy stdin `HandleRequest` is still accepted when the argv
+  slots are absent.
 - **stdout:** updated context as raw bytes
 - **Semantics:** Process classifies / selects Intentions and updates context.
   The sequencer is only an engine — it feeds cells and forwards context; it
-  does **not** run business classification. Empty stdin is an error; an empty
-  intention list still has a molecule encoding.
-- Each `IntentionCell` is `{ out_point, output, data }` (packed molecule
-  OutPoint / CellOutput + cell data).
+  does **not** run business classification. Selected order is the actual feed
+  order; invalid / non-orderbook Intentions are not selected and stay live.
+- Each `IntentionCell` is `{ out_point, output, data, confirmation_block_number }`
+  (packed molecule OutPoint / CellOutput, cell data, and the block height that
+  confirmed the cell). The confirmation height is the first-order time when the
+  payload's `order_time` is 0, so the sequencer must feed it from indexer
+  metadata — never a hardcoded zero.
+- Two Intentions with the same lock but different out points are both kept;
+  only the settlement limits one spend per lock.
 
 ### `Process.assemble`
 
-- **stdin:** raw context bytes
+- **argv:** `argv[1]` = final context bytes (hex); stdin is only the fallback
+  when the argv slot is absent.
 - **stdout:** empty = **none** (skip this round); otherwise complete molecule
   `Transaction` (`inputs`, `outputs`, `outputs_data`, `cell_deps`,
   `header_deps`, `witnesses`)
@@ -100,9 +117,13 @@ the sequencer can pass stdout through unchanged.
 - Locates the live Process state cell via host indexer search (TYPE_ID prefix
   matched to Intention `process_type_hash`). Intention inputs are loaded live;
   a failed lookup aborts the round.
-- The scaffold leaves `cell_deps` empty and charges the Process cell for the
-  serialized transaction it returns. The host may merge `cell_deps` for CID,
-  Process, and any xUDT before submission.
+- The scaffold leaves `cell_deps` and `header_deps` empty and charges the
+  Process cell for the serialized transaction it returns. The host may merge
+  `cell_deps` for CID, Process, and any xUDT before submission, and **must**
+  add the creating-block hash of every spent Intention input to `header_deps`:
+  Verify reads a first order's confirmation height with
+  `load_header(index, Source::Input)`, which only resolves when that block
+  hash is in `header_deps` (otherwise `ReadFailed`).
 - After merging, the host recalculates the fee from the final transaction size.
   It may reduce the recreated Process cell’s capacity by **only the shortfall**
   between that fee and the existing Process debit. Repeating this check on the
@@ -117,9 +138,14 @@ CKB builds lock groups from **inputs**, so an output-only Process lock on first
 mint never runs. Off-chain creation tools must validate Process lock + TYPE_ID;
 on-chain Process lock checks run on **spend** (`verify.rs`):
 
-1. **Transfer** (1→1 lock pair): TYPE_ID on both sides with equal type-script hash;
-   that TYPE_ID must not appear on non-Process-lock outputs; batch `[1,4]`; unique
-   beneficiary / refund assignment; fee budget rules.
+1. **Transfer** (1→1 lock pair): identical Process lock scripts and identical
+   state data on both sides; TYPE_ID on both sides with equal type-script hash;
+   that TYPE_ID must not appear on non-Process-lock outputs. Everything else is
+   settled by re-planning the transaction with the same deterministic planner
+   `Process.assemble` uses (`check_settlement`) and requiring every output to
+   match exactly — price-time priority, slippage, fees, residual order time,
+   batch bounds and capacity accounting in one comparison. There is **no refund
+   path**: timeout and cancel refunds never spend the state cell.
 2. **Burn** rejected.
 3. **Create** path exists for completeness but is not executed for output-only mints.
 
@@ -173,10 +199,32 @@ make -C contracts/simple_orderbook build
 
 # Host policy unit tests (no contract link)
 cargo test -p simple-orderbook-policy
+
+# Guest-level end-to-end: Process.handle/assemble in the offline SSRI executor,
+# then the returned transaction verified in a native CKB-VM with this contract
+# as the Process lock (needs the RISC-V binary above)
+cargo test -p simple-orderbook-tests
 ```
 
-Full FakeRpc / SSRI round-trips live in the dispatcher monorepo (`tests/src/process_example.rs`)
-and are not copied here. Wire integration tests when you have a local executor + fixtures.
+`tests/` is **not** a default member, so plain `cargo test` stays host-only; it
+fails with a clear message when `build/release/simple_orderbook` is missing.
+
+What the e2e suite pins down:
+
+- `Process.handle` + `Process.assemble` run as the real guest and return the
+  canonical settlement (state cell first, then payments, residuals, fee cells).
+- The host rule from **Process SSRI interface → `Process.assemble`** is
+  load-bearing: merging cell deps / header deps lengthens the transaction, and
+  the recreated Process cell must be reduced by exactly that fee shortfall.
+  Verify re-plans with the fee the transaction actually pays, so a host that
+  merges deps without the top-up is rejected (`CapacityInsufficient`).
+- Verify rejects rewritten state data (`ProcessPairInvalid`), a swapped payment
+  destination (`BeneficiaryAmountMismatch`), a state recreate that is not the
+  canonical plan (`CapacityInsufficient`) and a missing confirmation-height
+  header dep (`ReadFailed`).
+- xUDT amounts conserve under the **real** xUDT type script; the Intention lock
+  code is always-success, because the CID lock itself is covered by the
+  dispatcher test suite (`tests/src/process_example.rs`).
 
 ## Customization checklist
 
