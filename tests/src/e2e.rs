@@ -519,7 +519,7 @@ fn assemble_with_unmatched_xudt_order_still_verifies_when_state_fits_one_fee_cel
         .xudt_type
         .clone()
         .as_builder()
-        .args([0x99u8; 32].pack())
+        .args([0x99u8; 32])
         .build();
     let xudt_1_hash: [u8; 32] = xudt_1_type.calc_script_hash().unpack();
 
