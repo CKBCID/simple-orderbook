@@ -234,6 +234,50 @@ impl Scenario {
         )
     }
 
+    /// Same scenario with custom CKB ask and xUDT bid amounts.
+    pub fn with_amounts(mut self, ask_amount: u128, bid_amount: u128) -> Self {
+        let always_success = always_success_script(Vec::new());
+        let cid_code_hash: [u8; 32] = always_success.code_hash().unpack();
+        let cid_hash_type: u8 = always_success.hash_type().into();
+        self.ask = ckb_intention(
+            out_point(0x02, 0),
+            cid_code_hash,
+            cid_hash_type,
+            self.process_type_hash,
+            0xA1,
+            PayloadV0 {
+                version: 0,
+                target: TargetAsset::Xudt(self.xudt_type_hash),
+                price: PRICE,
+                slippage_bps: 10_000,
+                residual_seq: 0,
+                order_time: 0,
+            },
+            ask_amount,
+            ASK_HEIGHT,
+        );
+        self.bid = xudt_intention(
+            out_point(0x03, 0),
+            cid_code_hash,
+            cid_hash_type,
+            self.process_type_hash,
+            0xB1,
+            PayloadV0 {
+                version: 0,
+                target: TargetAsset::Ckb,
+                price: PRICE,
+                slippage_bps: 10_000,
+                residual_seq: 0,
+                order_time: 0,
+            },
+            &self.xudt_type,
+            bid_amount,
+            BID_FREE_CAPACITY,
+            BID_HEIGHT,
+        );
+        self
+    }
+
     /// Same scenario with the Process state cell funded to exactly
     /// `occupied + headroom` free capacity.
     pub fn with_state_headroom(mut self, headroom: u64) -> Self {

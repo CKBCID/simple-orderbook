@@ -11,8 +11,8 @@ use crate::host::{self, HostCell};
 use crate::ProcessError;
 use alloc::vec::Vec;
 use cid_intention_filter::{
-    decode_handle_request, decode_intention_list, encode_batch_plan, read_capped_from, BatchPlan,
-    IntentionCell, Order, FILTER_ACCEPTED, HANDLE_STDIN_MAX,
+    decode_intention_list, encode_batch_plan, read_capped_from, BatchPlan, IntentionCell, Order,
+    FILTER_ACCEPTED, HANDLE_STDIN_MAX,
 };
 use cid_protocol::{CidArgs, TYPE_ID_CODE_HASH};
 use ckb_cinnabar_verifier::ssri::{SsriArgs, SsriSource};
@@ -520,7 +520,7 @@ fn read_assemble_context(args: SsriArgs) -> core::result::Result<Vec<u8>, Proces
             .map(|b| b.to_vec())
             .map_err(|_| ProcessError::ReadFailed);
     }
-    read_stdin()
+    Err(ProcessError::ReadFailed)
 }
 
 /// Locate the live Process state cell whose TYPE_ID script hash equals
@@ -600,10 +600,7 @@ fn read_handle_args(
             decode_intention_list(&intentions_raw).map_err(|_| ProcessError::ReadFailed)?;
         return Ok((context, intentions));
     }
-    // Legacy stdin HandleRequest (dispatcher #22 shape).
-    let raw = read_stdin_capped(HANDLE_STDIN_MAX)?;
-    let req = decode_handle_request(&raw).map_err(|_| ProcessError::ReadFailed)?;
-    Ok((req.context, req.intentions))
+    Err(ProcessError::ReadFailed)
 }
 
 fn read_stdin() -> core::result::Result<Vec<u8>, ProcessError> {

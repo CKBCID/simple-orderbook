@@ -128,7 +128,7 @@ pub fn net_after_fee(gross: u128, permille: u8) -> u128 {
 /// slippage_bps / 10000, reject.
 pub fn price_within_slippage(expected_net: u128, actual_net: u128, slippage_bps: u64) -> bool {
     if expected_net == 0 {
-        return actual_net == 0;
+        return true;
     }
     // Better or equal is always OK.
     if actual_net >= expected_net {
@@ -166,6 +166,10 @@ mod tests {
         assert!(price_within_slippage(1000, 990, 100));
         assert!(!price_within_slippage(1000, 989, 100));
         assert!(price_within_slippage(1000, 1001, 0)); // better OK
+                                                       // Better-than-expected receipt when expected floors to 0 is always allowed.
+        assert!(price_within_slippage(0, 0, 0));
+        assert!(price_within_slippage(0, 1, 0));
+        assert!(price_within_slippage(0, 50, 0));
     }
 
     #[test]

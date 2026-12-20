@@ -9,7 +9,6 @@
 use alloc::vec::Vec;
 use cid_protocol::Script as CidScript;
 
-use crate::fee_from_tx_molecule_len;
 use crate::match_engine::OpenOrder;
 use crate::payload::PayloadV0;
 use crate::price::CKB_TYPE_HASH;
@@ -17,6 +16,7 @@ use crate::settle::{
     plan_settlement, SettleInput, SettlementOutput, SETTLE_MAX_ORDERS, XUDT_DATA_LEN,
 };
 use crate::state::OrderbookState;
+use crate::{fee_from_tx_molecule_len, max_allowed_fee};
 
 /// One spent Intention as seen on chain.
 #[derive(Clone, Debug)]
@@ -114,11 +114,12 @@ pub fn check_settlement(view: &SettlementView) -> Result<(), CheckError> {
     // and topped the state debit up to the final fee still verifies; the fee
     // may never be below what the transaction size requires.
     let required_fee = fee_from_tx_molecule_len(view.tx_molecule_len);
+    let max_fee = max_allowed_fee(required_fee);
     let miner_fee = view
         .total_in
         .checked_sub(view.total_out)
         .ok_or(CheckError::TxFee)?;
-    if miner_fee < required_fee {
+    if miner_fee < required_fee || miner_fee > max_fee {
         return Err(CheckError::TxFee);
     }
     let orders: Vec<OpenOrder> = view
@@ -577,6 +578,8 @@ mod tests {
             type_script: worse.type_script.clone(),
         });
         view.total_in += worse.capacity;
+        view.state_out += worse.capacity;
+        view.total_out += worse.capacity;
         assert_eq!(check_settlement(&view), Err(CheckError::UnspendableInput));
     }
 
@@ -600,5 +603,15 @@ mod tests {
         let mut view = full_fill_view();
         view.orders.truncate(1);
         assert_eq!(check_settlement(&view), Err(CheckError::TooFewOrders));
+    }
+
+    #[test]
+    fn rejects_inflated_miner_fee_draining_state_cell() {
+        let mut view = full_fill_view();
+        let drain = view.state_out - view.state_occupied;
+        assert!(drain > crate::MINER_FEE_RESERVE);
+        view.state_out -= drain;
+        view.total_out -= drain;
+        assert_eq!(check_settlement(&view), Err(CheckError::TxFee));
     }
 }

@@ -281,8 +281,8 @@ pub fn match_window(
             };
 
             let base_for_bid = match base_min_for_quote_min(bid_rem, trade_price, b_dec, q_dec) {
-                Some(b) if b > 0 => b,
-                _ => continue,
+                Some(b) => b,
+                None => continue,
             };
 
             let mut base_amt = ask_rem.min(base_for_bid);
@@ -336,15 +336,14 @@ pub fn match_window(
                     Some(q) => q,
                     None => continue,
                 };
-            let (ask_expected, ask_actual) = if bid_fee_collected {
-                (
-                    net_after_fee(ask_expected_gross, fee),
-                    net_after_fee(quote_amt, fee),
-                )
+            // Grill 3.18: judge slippage on post-fee net receipt against the
+            // order's limit-price expectation (do not deduct fee from expected).
+            let ask_actual = if bid_fee_collected {
+                net_after_fee(quote_amt, fee)
             } else {
-                (ask_expected_gross, quote_amt)
+                quote_amt
             };
-            if !price_within_slippage(ask_expected, ask_actual, ask.payload.slippage_bps) {
+            if !price_within_slippage(ask_expected_gross, ask_actual, ask.payload.slippage_bps) {
                 continue;
             }
 
@@ -353,15 +352,12 @@ pub fn match_window(
                     Some(b) => b,
                     None => continue,
                 };
-            let (bid_expected, bid_actual) = if ask_fee_collected {
-                (
-                    net_after_fee(bid_expected_gross, fee),
-                    net_after_fee(base_amt, fee),
-                )
+            let bid_actual = if ask_fee_collected {
+                net_after_fee(base_amt, fee)
             } else {
-                (bid_expected_gross, base_amt)
+                base_amt
             };
-            if !price_within_slippage(bid_expected, bid_actual, bid.payload.slippage_bps) {
+            if !price_within_slippage(bid_expected_gross, bid_actual, bid.payload.slippage_bps) {
                 continue;
             }
 
@@ -600,5 +596,62 @@ mod tests {
                 .fills
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn net_slippage_deducts_fee_from_actual_not_expected() {
+        let st = state_ckb_xudt(); // 3‰ fee = 30 bps
+        let fees = fees_collecting();
+
+        // At equal price (1.0) with 3‰ fee: net receipt is 99.7% of limit-price
+        // gross expectation (30 bps worse). slippage_bps = 0 must reject; 30 bps allows.
+        let mut ask = order(0, true, PRICE_SCALE, 100_000_000, 100, 0);
+        let mut bid = order(1, false, PRICE_SCALE, 1_000_000_000_000_000_000, 101, 1);
+        ask.payload.slippage_bps = 0;
+        bid.payload.slippage_bps = 0;
+        let rejected = match_window(&st, &[ask.clone(), bid.clone()], &fees, &Blocked::default());
+        assert!(rejected.fills.is_empty());
+
+        ask.payload.slippage_bps = 30;
+        bid.payload.slippage_bps = 30;
+        let accepted = match_window(&st, &[ask, bid], &fees, &Blocked::default());
+        assert_eq!(accepted.fills.len(), 1);
+    }
+
+    #[test]
+    fn zero_delivery_bumps_base_from_zero_to_one() {
+        // Pair where both sides are xUDT (18 decimals) so 1:1 min units.
+        // Price = 1.5 (1.5 * PRICE_SCALE): bid_rem = 1 quote min unit floors
+        // base_min_for_quote_min(1, 1.5) to 0, while quote_min_for_base_min(1, 1.5) = 1.
+        // §3.19 bumps base from 0 to 1 min unit; both sides afford (1, 1).
+        let xudt_a = [0xBB; 32];
+        let xudt_b = [0xCC; 32];
+        let st = OrderbookState {
+            timeout_blocks: 25,
+            xudt_fee_lock: cid_protocol::Script::default(),
+            pairs: alloc::vec![crate::TradingPair {
+                base: xudt_a,
+                quote: xudt_b,
+            }],
+            fee_rate_permille: 0,
+        };
+        let fees = FeePolicy {
+            rate_permille: 0,
+            xudt_collectable: alloc::vec![],
+        };
+        let mut ask = order(0, true, 150_000_000, 10, 100, 0);
+        ask.current_asset = xudt_a;
+        ask.payload.target = crate::TargetAsset::Xudt(xudt_b);
+        ask.payload.slippage_bps = 10_000;
+
+        let mut bid = order(1, false, 150_000_000, 1, 101, 1);
+        bid.current_asset = xudt_b;
+        bid.payload.target = crate::TargetAsset::Xudt(xudt_a);
+        bid.payload.slippage_bps = 10_000;
+
+        let plan = match_window(&st, &[ask, bid], &fees, &Blocked::default());
+        assert_eq!(plan.fills.len(), 1);
+        assert_eq!(plan.fills[0].base_amount, 1);
+        assert_eq!(plan.fills[0].quote_amount, 1);
     }
 }

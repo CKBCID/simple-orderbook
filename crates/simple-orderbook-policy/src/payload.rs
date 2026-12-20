@@ -42,6 +42,11 @@ pub fn decode_payload_v0(bytes: &[u8]) -> Result<PayloadV0, ()> {
     if p.price == 0 {
         return Err(());
     }
+    // First order (residual_seq == 0) must leave order_time blank (0) so
+    // on-chain Verify uses its confirmation block height (grill 3.9 / 3.11).
+    if p.residual_seq == 0 && p.order_time != 0 {
+        return Err(());
+    }
     Ok(p)
 }
 
@@ -75,5 +80,27 @@ mod tests {
         };
         let bytes = serde_molecule::to_vec(&p, false).unwrap();
         assert!(decode_payload_v0(&bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_first_order_with_nonzero_order_time() {
+        let p = PayloadV0 {
+            version: ORDERBOOK_PAYLOAD_VERSION,
+            target: TargetAsset::Ckb,
+            price: 100,
+            slippage_bps: 0,
+            residual_seq: 0,
+            order_time: 123,
+        };
+        let bytes = encode_payload_v0(&p).unwrap();
+        assert!(decode_payload_v0(&bytes).is_err());
+
+        // Residual (residual_seq > 0) carrying original order_time is valid.
+        let r = PayloadV0 {
+            residual_seq: 1,
+            ..p
+        };
+        let r_bytes = encode_payload_v0(&r).unwrap();
+        assert_eq!(decode_payload_v0(&r_bytes).unwrap(), r);
     }
 }

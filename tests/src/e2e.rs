@@ -470,3 +470,164 @@ fn assemble_skips_round_without_counterparty() {
         "a single Intention has nothing to settle against"
     );
 }
+
+#[test]
+fn verify_rejects_inflated_miner_fee_draining_state_cell() {
+    let scenario = Scenario::build();
+    let (rpc, mut skeleton) = finalized(&scenario);
+    let state_occupied = scenario.state_occupied();
+    let state_out = capacity(&skeleton.outputs[0].output);
+    assert!(state_out > state_occupied + 10 * CKB);
+    // Attacker sets state recreate down to occupied, turning all free CKB into miner fee.
+    skeleton.outputs[0].output = skeleton.outputs[0]
+        .output
+        .clone()
+        .as_builder()
+        .capacity(state_occupied)
+        .build();
+
+    let err = verify(&rpc, skeleton).expect_err("inflated miner fee must be rejected");
+    assert_eq!(exit(err), ERROR_CAPACITY_INSUFFICIENT);
+}
+
+#[test]
+fn assembled_large_xudt_settlement_above_u64_max_verifies_on_chain() {
+    // 25 xUDT (18 decimals) exceeds u64::MAX (~18.4467 * 10^18).
+    let large_xudt: u128 = 25 * 1_000_000_000_000_000_000u128;
+    let scenario = Scenario::build().with_amounts(25 * CKB as u128, large_xudt);
+    let (rpc, skeleton) = finalized(&scenario);
+    verify(&rpc, skeleton).expect("25 xUDT settlement must verify on chain");
+}
+
+#[test]
+fn assemble_with_unmatched_xudt_order_still_verifies_when_state_fits_one_fee_cell() {
+    use ckb_cinnabar_calculator::re_exports::ckb_types::{
+        packed::{OutPoint, Script},
+        prelude::{Builder, Entity, Pack, Unpack},
+    };
+    use ckb_cinnabar_calculator::simulation::always_success_script;
+    use simple_orderbook_policy::{
+        decode_state, encode_payload_v0, encode_state, encode_xudt_amount,
+        occupied_capacity_shannons, packed_script_args_len, PayloadV0, TargetAsset, TradingPair,
+        CKB_TYPE_HASH, MINER_FEE_RESERVE, PRICE_SCALE, XUDT_DATA_LEN,
+    };
+
+    // Build a scenario whose state configures two pairs: CKB/xUDT_1 and CKB/xUDT_2,
+    // with headroom for only ONE xUDT fee cell + MINER_FEE_RESERVE.
+    let mut scenario = Scenario::build();
+    let xudt_1_type: Script = scenario
+        .xudt_type
+        .clone()
+        .as_builder()
+        .args(vec![0x99u8; 32].pack())
+        .build();
+    let xudt_1_hash: [u8; 32] = xudt_1_type.calc_script_hash().unpack();
+
+    let mut state = decode_state(&scenario.state_cell.data).expect("state");
+    state.pairs.insert(
+        0,
+        TradingPair {
+            base: CKB_TYPE_HASH,
+            quote: xudt_1_hash,
+        },
+    );
+    let new_state_data = encode_state(&state).expect("encode state");
+    scenario.state_cell = ckb_cinnabar_calculator::skeleton::CellOutputEx::new(
+        scenario.state_cell.output.clone(),
+        new_state_data,
+    );
+    // Headroom fits 1 xUDT fee cell + MINER_FEE_RESERVE, NOT 2 fee cells.
+    let one_fee_cell = scenario.xudt_fee_cell_occupied();
+    scenario = scenario.with_state_headroom(MINER_FEE_RESERVE + one_fee_cell + 10 * CKB);
+
+    // Unmatched xUDT_1 bid placed BEFORE the matching CKB/xUDT_2 pair in feed order.
+    let always_success = always_success_script(Vec::new());
+    let cid_code_hash: [u8; 32] = always_success.code_hash().unpack();
+    let cid_hash_type: u8 = always_success.hash_type().into();
+    let user_lock = cid_protocol::Script {
+        code_hash: cid_code_hash,
+        hash_type: cid_hash_type,
+        args: vec![0xE1; 20],
+    };
+    let payload_bytes = encode_payload_v0(&PayloadV0 {
+        version: 0,
+        target: TargetAsset::Ckb,
+        price: PRICE_SCALE,
+        slippage_bps: 10_000,
+        residual_seq: 0,
+        order_time: 0,
+    })
+    .expect("payload");
+    let lock_args = cid_protocol::CidArgs::new(
+        scenario.process_type_hash,
+        user_lock,
+        cid_protocol::Payload {
+            data: payload_bytes,
+        },
+    )
+    .encode()
+    .expect("cid args");
+    let unmatched_lock = Script::new_builder()
+        .code_hash(cid_code_hash.pack())
+        .hash_type(cid_hash_type)
+        .args(lock_args.pack())
+        .build();
+    let type_args = packed_script_args_len(xudt_1_type.as_slice()).expect("type args");
+    let unmatched_cap = occupied_capacity_shannons(
+        unmatched_lock.args().raw_data().len(),
+        Some(type_args),
+        XUDT_DATA_LEN,
+    ) + 10 * CKB;
+    let unmatched_output =
+        ckb_cinnabar_calculator::re_exports::ckb_types::packed::CellOutput::new_builder()
+            .capacity(unmatched_cap)
+            .lock(unmatched_lock)
+            .type_(Some(xudt_1_type).pack())
+            .build();
+    let unmatched_data = encode_xudt_amount(1_000_000_000_000_000_000u128);
+    let unmatched_op = OutPoint::new_builder()
+        .tx_hash([0x04u8; 32].pack())
+        .index(0u32)
+        .build();
+
+    let host = scenario.mock_host();
+    host.insert_cell_bytes(
+        unmatched_op.as_slice(),
+        unmatched_output.as_slice(),
+        unmatched_data.clone(),
+    )
+    .expect("insert unmatched cell");
+
+    let feed = vec![
+        cid_intention_filter::IntentionCell {
+            out_point: unmatched_op.as_slice().to_vec(),
+            output: unmatched_output.as_slice().to_vec(),
+            data: unmatched_data,
+            confirmation_block_number: 999,
+        },
+        scenario.ask.wire(),
+        scenario.bid.wire(),
+    ];
+
+    let exec = cid_process_executor::ProcessExecutor::new(scenario.guest.clone());
+    let ctx = exec.new_context().expect("new_context");
+    let ctx = exec
+        .handle(&cid_intention_filter::HandleRequest {
+            context: ctx,
+            intentions: feed,
+        })
+        .expect("handle");
+    let assembled = exec
+        .assemble(&ctx, host)
+        .expect("assemble")
+        .expect("must settle the matching CKB/xUDT_2 pair");
+
+    // Only state + ask + bid are spent (unmatched xUDT_1 stays live), and the
+    // finalized tx must verify on chain with the xUDT_2 fee cell collected.
+    assert_eq!(assembled.inputs.len(), 3);
+    let rpc = scenario.seed_rpc();
+    let mut skeleton = skeleton_from(&scenario, &assembled);
+    attach_deps(&scenario, &rpc, &mut skeleton);
+    top_up_state_fee(&mut skeleton);
+    verify(&rpc, skeleton).expect("unmatched xUDT_1 must not break Verify on CKB/xUDT_2");
+}
