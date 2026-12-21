@@ -14,3 +14,5 @@ cid-intention-filter = { workspace = true }
 cid-process-executor = { workspace = true }
 simple-orderbook-policy = { path = "../crates/simple-orderbook-policy" }
 ckb-cinnabar-calculator = { workspace = true }
+serde = { workspace = true }
+serde_molecule = { workspace = true }

@@ -25,7 +25,10 @@ use ckb_cinnabar_calculator::{
     skeleton::TransactionSkeleton,
     CalculatorError, TransactionCalculator,
 };
-use simple_orderbook_policy::{decode_state, fee_from_tx_molecule_len, parse_xudt_amount};
+use simple_orderbook_policy::{
+    decode_state, fee_from_tx_molecule_len, occupied_capacity_shannons, parse_xudt_amount,
+    PayloadV0, TargetAsset, PRICE_SCALE,
+};
 
 use crate::fixture::{Scenario, BID_AMOUNT, CKB, GUEST_CONTRACT, XUDT_CONTRACT};
 
@@ -637,10 +640,16 @@ fn assemble_with_unmatched_xudt_order_still_verifies_when_state_fits_one_fee_cel
 // when its full lineage back to a first order is verified off-chain.
 
 use cid_process_executor::MockHost;
-use ckb_cinnabar_calculator::re_exports::ckb_types::packed::{
-    CellOutputVec, OutPoint as PackedOutPoint, RawTransaction,
+use ckb_cinnabar_calculator::re_exports::ckb_types::{
+    core::ScriptHashType,
+    packed::{CellOutputVec, OutPoint as PackedOutPoint, RawTransaction, Script},
 };
 use simple_orderbook_policy::{encode_payload_v0, encode_xudt_amount};
+
+/// CKB `MAX_BLOCK_BYTES` plus the 24-byte `TransactionQueryResult` wrapper.
+const MAX_TX_QUERY_BYTES: usize = 597_000 + 24;
+/// Old guest cap that sat below a chain-legal creating transaction.
+const OLD_TX_QUERY_CAP: usize = 512 * 1024;
 
 const ROOT_HEIGHT: u64 = 500;
 const COMPETING_HEIGHT: u64 = 1_000;
@@ -756,6 +765,115 @@ fn assemble_with_host(
             .expect("Process.handle");
     }
     executor.assemble(&context, host).expect("Process.assemble")
+}
+
+#[derive(serde::Deserialize)]
+struct HandleContext {
+    #[serde(with = "serde_molecule::dynvec_serde")]
+    selected: Vec<IntentionCell>,
+}
+
+/// Run `Process.handle` only and return the selected out points.
+fn handle_selected(scenario: &Scenario, feed: &[IntentionCell], host: MockHost) -> Vec<Vec<u8>> {
+    let executor = ProcessExecutor::new(scenario.guest.clone());
+    let mut context = executor.new_context().expect("Process.new_context");
+    for chunk in feed.chunks(4) {
+        let encoded = encode_intention_list(chunk).expect("encode intention list");
+        context = executor
+            .handle_argv_with_host(&context, &encoded, host.clone())
+            .expect("Process.handle");
+    }
+    if context.is_empty() {
+        return Vec::new();
+    }
+    let ctx: HandleContext =
+        serde_molecule::from_slice(&context, false).expect("decode handle context");
+    ctx.selected.into_iter().map(|c| c.out_point).collect()
+}
+
+fn selected_contains(selected: &[Vec<u8>], intention: &crate::fixture::Intention) -> bool {
+    selected
+        .iter()
+        .any(|op| op.as_slice() == intention.out_point.as_slice())
+}
+
+fn pad_tx_witness(tx: &Transaction, pad_len: usize) -> Transaction {
+    let mut witnesses: Vec<_> = tx.witnesses().into_iter().collect();
+    witnesses.push(vec![0u8; pad_len].pack());
+    Transaction::new_builder()
+        .raw(tx.raw())
+        .witnesses(witnesses)
+        .build()
+}
+
+fn intention_with_user_lock(
+    intention: &crate::fixture::Intention,
+    user_lock: cid_protocol::Script,
+) -> crate::fixture::Intention {
+    let mut cid = CidArgs::decode(&intention.lock_args).expect("cid args");
+    cid.entry.user_lock = user_lock;
+    let lock_args = cid.encode().expect("encode cid args");
+    let output = intention.cell.output.clone();
+    let type_args_len = output.type_().to_opt().map(|t| t.args().raw_data().len());
+    let data_len = intention.cell.data.len();
+    let old_occ = occupied_capacity_shannons(
+        output.lock().args().raw_data().len(),
+        type_args_len,
+        data_len,
+    );
+    let new_occ = occupied_capacity_shannons(lock_args.len(), type_args_len, data_len);
+    let capacity: u64 = output.capacity().unpack();
+    let free = capacity.saturating_sub(old_occ);
+    let new_output = output
+        .clone()
+        .as_builder()
+        .capacity(new_occ + free)
+        .lock(
+            output
+                .lock()
+                .as_builder()
+                .args(lock_args.clone().pack())
+                .build(),
+        )
+        .build();
+    crate::fixture::Intention {
+        out_point: intention.out_point.clone(),
+        cell: ckb_cinnabar_calculator::skeleton::CellOutputEx::new(
+            new_output,
+            intention.cell.data.clone(),
+        ),
+        confirmation_block_number: intention.confirmation_block_number,
+        lock_args,
+    }
+}
+
+fn extract_output_locked_to(
+    settlement: &Transaction,
+    lock: &Script,
+    confirmation_block_number: u64,
+) -> crate::fixture::Intention {
+    for (i, output) in settlement.raw().outputs().into_iter().enumerate() {
+        if output.lock().as_slice() != lock.as_slice() {
+            continue;
+        }
+        let data = settlement
+            .raw()
+            .outputs_data()
+            .get(i)
+            .expect("data")
+            .raw_data()
+            .to_vec();
+        return crate::fixture::Intention {
+            out_point: PackedOutPoint::new_builder()
+                .tx_hash(tx_hash32(settlement).pack())
+                .index(i as u32)
+                .build(),
+            cell: ckb_cinnabar_calculator::skeleton::CellOutputEx::new(output, data),
+            confirmation_block_number,
+            lock_args: lock.args().raw_data().to_vec(),
+        };
+    }
+    panic!("settlement must emit a payment locked to the disguise CID lock");
 }
 
 fn spent(assembled: &AssembledTx, intention: &crate::fixture::Intention) -> bool {
@@ -1010,80 +1128,115 @@ fn assemble_skips_residual_with_zero_order_time() {
 
 #[test]
 fn assemble_skips_payment_output_disguised_as_residual() {
-    // Synthetic "settlement" that spends the Process state and a parent ask, but
-    // whose Payment-shaped output is a forged CID Intention (seq=1, time=1)
-    // whose inner user_lock does NOT match the spent parent. Lineage must reject it.
-    let mut scenario = Scenario::build();
+    // Real partial fill: the ask's user_lock is a CID lock whose payload looks
+    // like a residual bid (seq=1). The settlement Payment is therefore a live
+    // xUDT cell locked to that CID lock. Feeding it back must fail lineage
+    // because the Payment's inner user_lock is not the spent ask's user_lock.
+    let mut scenario = Scenario::build().with_amounts(2 * CKB as u128, BID_AMOUNT);
+    let cid_code_hash: [u8; 32] = scenario.ask.cell.output.lock().code_hash().unpack();
+    let cid_hash_type: u8 = scenario.ask.cell.output.lock().hash_type().into();
+    let disguise_user = cid_protocol::Script {
+        code_hash: cid_code_hash,
+        hash_type: cid_hash_type,
+        args: vec![0xD1],
+    };
+    let disguise_payload = encode_payload_v0(&PayloadV0 {
+        version: 0,
+        target: TargetAsset::Ckb,
+        price: PRICE_SCALE,
+        slippage_bps: 10_000,
+        residual_seq: 1,
+        order_time: ROOT_HEIGHT,
+    })
+    .expect("disguise payload");
+    let disguise_lock_args = CidArgs::new(
+        scenario.process_type_hash,
+        disguise_user,
+        cid_protocol::Payload {
+            data: disguise_payload,
+        },
+    )
+    .encode()
+    .expect("disguise cid args");
+    let disguise_lock = Script::new_builder()
+        .code_hash(cid_code_hash.pack())
+        .hash_type(ScriptHashType::Data1)
+        .args(disguise_lock_args.clone().pack())
+        .build();
+
+    scenario.ask = intention_with_user_lock(
+        &scenario.ask,
+        cid_protocol::Script {
+            code_hash: cid_code_hash,
+            hash_type: cid_hash_type,
+            args: disguise_lock_args,
+        },
+    );
+
+    let ask_creating = cell_creating_tx(&scenario.ask.cell.output, &scenario.ask.cell.data, 0x81);
+    let bid_creating = cell_creating_tx(&scenario.bid.cell.output, &scenario.bid.cell.data, 0x82);
     let state_creating =
-        cell_creating_tx(&scenario.state_cell.output, &scenario.state_cell.data, 0x81);
-    let ask_creating = cell_creating_tx(&scenario.ask.cell.output, &scenario.ask.cell.data, 0x82);
+        cell_creating_tx(&scenario.state_cell.output, &scenario.state_cell.data, 0x83);
+    scenario.ask = rebind_intention(&scenario.ask, tx_hash32(&ask_creating), ROOT_HEIGHT);
+    scenario.bid = rebind_intention(&scenario.bid, tx_hash32(&bid_creating), ROOT_HEIGHT + 1);
     scenario.state_out_point = PackedOutPoint::new_builder()
         .tx_hash(tx_hash32(&state_creating).pack())
         .index(0u32)
         .build();
-    scenario.ask = rebind_intention(&scenario.ask, tx_hash32(&ask_creating), ROOT_HEIGHT);
 
-    let forged = ask_variant(&scenario.ask, [0u8; 32], 0xEE, 1, 1, SETTLEMENT_HEIGHT);
-    // Settlement-like tx: spends state + ask, outputs forged cell (Payment disguise).
-    let settlement = Transaction::new_builder()
-        .raw(
-            RawTransaction::new_builder()
-                .inputs(
-                    ckb_cinnabar_calculator::re_exports::ckb_types::packed::CellInputVec::new_builder()
-                        .set(vec![
-                            ckb_cinnabar_calculator::re_exports::ckb_types::packed::CellInput::new_builder()
-                                .previous_output(scenario.state_out_point.clone())
-                                .build(),
-                            ckb_cinnabar_calculator::re_exports::ckb_types::packed::CellInput::new_builder()
-                                .previous_output(scenario.ask.out_point.clone())
-                                .build(),
-                        ])
-                        .build(),
-                )
-                .outputs(
-                    CellOutputVec::new_builder()
-                        .set(vec![
-                            scenario.state_cell.output.clone(),
-                            forged.cell.output.clone(),
-                        ])
-                        .build(),
-                )
-                .outputs_data(vec![
-                    scenario.state_cell.data.clone().pack(),
-                    forged.cell.data.clone().pack(),
-                ])
-                .build(),
-        )
-        .witnesses(vec![[0x99u8].pack()])
-        .build();
-    let disguise = rebind_intention(&forged, tx_hash32(&settlement), SETTLEMENT_HEIGHT);
-    // Point disguise at output index 1.
-    let disguise = {
-        let mut d = disguise;
-        d.out_point = PackedOutPoint::new_builder()
-            .tx_hash(tx_hash32(&settlement).pack())
-            .index(1u32)
-            .build();
-        d
-    };
-
-    let mut bid = scenario.bid.clone();
-    let bid_creating = cell_creating_tx(&bid.cell.output, &bid.cell.data, 0x83);
-    bid = rebind_intention(&bid, tx_hash32(&bid_creating), COMPETING_HEIGHT);
-
-    let feed = vec![disguise.wire(), bid.wire()];
-    let host = host_with_txs(
+    let host1 = host_with_txs(
         &scenario,
-        &[&disguise, &bid],
+        &[],
+        &[
+            (&ask_creating, ROOT_HEIGHT),
+            (&bid_creating, ROOT_HEIGHT + 1),
+            (&state_creating, ROOT_HEIGHT),
+        ],
+    );
+    let assembled_r1 = assemble_with_host(
+        &scenario,
+        &[scenario.ask.wire(), scenario.bid.wire()],
+        host1,
+    )
+    .expect("partial fill must settle");
+    let settlement = Transaction::from_slice(assembled_r1.as_molecule_bytes()).expect("tx");
+    let payment = extract_output_locked_to(&settlement, &disguise_lock, SETTLEMENT_HEIGHT);
+    let payment_cid = CidArgs::decode(&payment.lock_args).expect("payment is CID-locked");
+    let payment_payload =
+        simple_orderbook_policy::decode_payload_v0(&payment_cid.entry.payload.data)
+            .expect("payment payload");
+    assert_eq!(payment_payload.residual_seq, 1);
+    assert_eq!(payment_payload.order_time, ROOT_HEIGHT);
+
+    // `ask_variant` rewrites `user_lock.args` to a 1-byte tag, so it must start
+    // from a default ask rather than the disguise-locked scenario ask.
+    let default_ask = Scenario::build().ask;
+    let mut match_ask = ask_variant(&default_ask, [0u8; 32], 0xC3, 0, 0, COMPETING_HEIGHT);
+    let match_ask_creating = cell_creating_tx(&match_ask.cell.output, &match_ask.cell.data, 0x84);
+    match_ask = rebind_intention(&match_ask, tx_hash32(&match_ask_creating), COMPETING_HEIGHT);
+
+    let feed = vec![payment.wire(), match_ask.wire()];
+    let host2 = host_with_txs(
+        &scenario,
+        &[&payment, &match_ask],
         &[
             (&state_creating, ROOT_HEIGHT),
             (&ask_creating, ROOT_HEIGHT),
             (&settlement, SETTLEMENT_HEIGHT),
-            (&bid_creating, COMPETING_HEIGHT),
+            (&match_ask_creating, COMPETING_HEIGHT),
         ],
     );
+    let selected = handle_selected(&scenario, &feed, host2.clone());
     assert!(
-        assemble_with_host(&scenario, &feed, host).is_none(),
+        !selected_contains(&selected, &payment),
+        "handle must not select a real Payment disguised as a residual"
+    );
+    assert!(
+        selected_contains(&selected, &match_ask),
+        "handle must still select the honest first-order ask"
+    );
+    assert!(
+        assemble_with_host(&scenario, &feed, host2).is_none(),
         "Payment disguised as residual must not match"
     );
 }
@@ -1094,8 +1247,135 @@ fn handle_path_skips_forged_residual() {
     let forged = ask_variant(&scenario.ask, [0x06; 32], 0xA4, 1, 1, 3_000);
     let feed = vec![forged.wire(), scenario.bid.wire()];
     let host = host_with_txs(&scenario, &[&forged], &[]);
+    let selected = handle_selected(&scenario, &feed, host.clone());
+    assert!(
+        !selected_contains(&selected, &forged),
+        "handle must not select a forged residual"
+    );
+    assert!(
+        selected_contains(&selected, &scenario.bid),
+        "handle must still select the honest bid"
+    );
     // handle + assemble with only forged+bid must skip forged and produce no settlement.
     assert!(assemble_with_host(&scenario, &feed, host).is_none());
+}
+
+#[test]
+fn transaction_query_result_wrapper_overhead_is_24_bytes() {
+    for n in [0usize, 1, 4096, OLD_TX_QUERY_CAP, 597_000] {
+        let tx = vec![0u8; n];
+        let enc = cid_process_executor::encode_transaction_query_result(500, &tx)
+            .expect("encode TransactionQueryResult");
+        assert_eq!(enc.len(), n + 24, "wrapper overhead must stay 24 bytes");
+    }
+}
+
+#[test]
+fn residual_lineage_reads_creating_tx_above_old_512kib_cap() {
+    // Parent first-order creating tx is padded past the old 512 KiB guest cap
+    // but stays inside the chain-legal bound. Lineage must still verify.
+    let mut scenario = Scenario::build().with_amounts(2 * CKB as u128, BID_AMOUNT);
+    let ask_creating = pad_tx_witness(
+        &cell_creating_tx(&scenario.ask.cell.output, &scenario.ask.cell.data, 0x11),
+        530_000,
+    );
+    assert!(
+        ask_creating.as_slice().len() > OLD_TX_QUERY_CAP,
+        "padded creating tx must exceed the old 512 KiB cap"
+    );
+    assert!(
+        ask_creating.as_slice().len() + 24 <= MAX_TX_QUERY_BYTES,
+        "padded creating tx must stay within the chain-legal query bound"
+    );
+    let bid_creating = cell_creating_tx(&scenario.bid.cell.output, &scenario.bid.cell.data, 0x22);
+    let state_creating =
+        cell_creating_tx(&scenario.state_cell.output, &scenario.state_cell.data, 0x33);
+    scenario.ask = rebind_intention(&scenario.ask, tx_hash32(&ask_creating), ROOT_HEIGHT);
+    scenario.bid = rebind_intention(&scenario.bid, tx_hash32(&bid_creating), ROOT_HEIGHT + 1);
+    scenario.state_out_point = PackedOutPoint::new_builder()
+        .tx_hash(tx_hash32(&state_creating).pack())
+        .index(0u32)
+        .build();
+
+    let host1 = host_with_txs(
+        &scenario,
+        &[],
+        &[
+            (&ask_creating, ROOT_HEIGHT),
+            (&bid_creating, ROOT_HEIGHT + 1),
+            (&state_creating, ROOT_HEIGHT),
+        ],
+    );
+    let assembled_r1 = assemble_with_host(
+        &scenario,
+        &[scenario.ask.wire(), scenario.bid.wire()],
+        host1,
+    )
+    .expect("round 1 partial fill");
+    let settlement = Transaction::from_slice(assembled_r1.as_molecule_bytes()).expect("tx");
+    let residual = extract_residual(&scenario, &settlement);
+
+    let mut competing = ask_variant(&scenario.ask, [0u8; 32], 0xC1, 0, 0, COMPETING_HEIGHT);
+    let competing_creating = cell_creating_tx(&competing.cell.output, &competing.cell.data, 0x44);
+    competing = rebind_intention(&competing, tx_hash32(&competing_creating), COMPETING_HEIGHT);
+
+    let mut new_bid = scenario.bid.clone();
+    let new_bid_creating = cell_creating_tx(&new_bid.cell.output, &new_bid.cell.data, 0x55);
+    new_bid = rebind_intention(&new_bid, tx_hash32(&new_bid_creating), COMPETING_HEIGHT + 1);
+
+    let feed2 = vec![competing.wire(), new_bid.wire(), residual.wire()];
+    let host2 = host_with_txs(
+        &scenario,
+        &[&competing, &new_bid, &residual],
+        &[
+            (&ask_creating, ROOT_HEIGHT),
+            (&state_creating, ROOT_HEIGHT),
+            (&settlement, SETTLEMENT_HEIGHT),
+            (&competing_creating, COMPETING_HEIGHT),
+            (&new_bid_creating, COMPETING_HEIGHT + 1),
+        ],
+    );
+    let selected = handle_selected(&scenario, &feed2, host2.clone());
+    assert!(
+        selected_contains(&selected, &residual),
+        "handle must select a residual whose parent creating tx exceeds 512 KiB"
+    );
+    let assembled =
+        assemble_with_host(&scenario, &feed2, host2).expect("residual and bid must settle");
+    assert!(spent(&assembled, &residual));
+    assert!(!spent(&assembled, &competing));
+}
+
+#[test]
+fn oversized_creating_history_skips_residual_without_stalling_match() {
+    let scenario = Scenario::build();
+    let forged = ask_variant(&scenario.ask, [0x06; 32], 0xA4, 1, 1, 3_000);
+    let feed = vec![forged.wire(), scenario.ask.wire(), scenario.bid.wire()];
+    let host = host_with_txs(&scenario, &[&forged], &[]);
+    host.insert_transaction_bytes_with_block([0x06; 32], vec![0u8; MAX_TX_QUERY_BYTES + 1], 3_000);
+    let selected = handle_selected(&scenario, &feed, host.clone());
+    assert!(!selected_contains(&selected, &forged));
+    assert!(selected_contains(&selected, &scenario.ask));
+    assert!(selected_contains(&selected, &scenario.bid));
+    let assembled =
+        assemble_with_host(&scenario, &feed, host).expect("honest ask and bid must still settle");
+    assert!(!spent(&assembled, &forged));
+    assert!(spent(&assembled, &scenario.ask));
+}
+
+#[test]
+fn undecodable_creating_history_skips_residual_without_stalling_match() {
+    let scenario = Scenario::build();
+    let forged = ask_variant(&scenario.ask, [0x07; 32], 0xA5, 1, 1, 3_000);
+    let feed = vec![forged.wire(), scenario.ask.wire(), scenario.bid.wire()];
+    let host = host_with_txs(&scenario, &[&forged], &[]);
+    host.insert_transaction_bytes_with_block([0x07; 32], vec![0xFFu8; 64], 3_000);
+    let selected = handle_selected(&scenario, &feed, host.clone());
+    assert!(!selected_contains(&selected, &forged));
+    let assembled =
+        assemble_with_host(&scenario, &feed, host).expect("honest ask and bid must still settle");
+    assert!(!spent(&assembled, &forged));
+    assert!(spent(&assembled, &scenario.ask));
 }
 
 #[test]

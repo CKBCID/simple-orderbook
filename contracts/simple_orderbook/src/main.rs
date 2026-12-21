@@ -9,7 +9,7 @@ mod verify;
 
 pub use deposit::MIN_DEPOSIT_CAPACITY;
 
-use ckb_cinnabar_verifier::{cinnabar_main, define_errors, CUSTOM_ERROR_START, TREE_ROOT};
+use ckb_cinnabar_verifier::{define_errors, CUSTOM_ERROR_START, TREE_ROOT};
 
 const ERROR_PROCESS_PAIR_INVALID: i8 = 30;
 const ERROR_BATCH_COUNT_INVALID: i8 = 31;
@@ -48,14 +48,51 @@ define_errors!(ProcessError, {
 #[derive(Default)]
 struct Context;
 
-cinnabar_main!(
-    Context,
-    (TREE_ROOT, verify::Root),
-    SSRI {
-        "Process.new_context" => ssri::new_context_handler,
-        "Process.batch" => ssri::batch_handler,
-        "Process.handle" => ssri::handle_handler,
-        "Process.assemble" => ssri::assemble_handler,
-        "Process.init_state" => ssri::init_state_handler,
-    },
-);
+// ckb-std's default heap is 516 KiB, which cannot hold a chain-legal
+// `get_transaction` payload (up to 597_024 bytes). The buddy allocator rounds
+// that payload up to 1 MiB, and lineage also materializes the packed
+// `Transaction`. 2560 KiB covers those blocks while the ELF image + 1 MiB
+// stack still fit in the 4 MiB CKB-VM.
+const GUEST_FIXED_HEAP: usize = 4 * 1024;
+const GUEST_DYNAMIC_HEAP: usize = 2560 * 1024;
+ckb_std::default_alloc!(GUEST_FIXED_HEAP, GUEST_DYNAMIC_HEAP, 64);
+ckb_std::entry!(program_entry);
+
+pub fn program_entry() -> i8 {
+    match program_entry_inner() {
+        Ok(()) => 0,
+        Err(err) => err.into(),
+    }
+}
+
+fn program_entry_inner() -> ckb_cinnabar_verifier::Result<()> {
+    if ckb_cinnabar_verifier::re_exports::ckb_ssri_std::should_fallback()
+        .map_err(ckb_cinnabar_verifier::Error::from)?
+    {
+        let mut ctx = Context::default();
+        let mut verifier = ckb_cinnabar_verifier::TransactionVerifier::default();
+        verifier.add_verifier(TREE_ROOT, alloc::boxed::Box::new(<verify::Root>::default()));
+        verifier.run(&mut ctx)
+    } else {
+        let argv = ckb_std::env::argv();
+        let bytes = {
+            use ckb_cinnabar_verifier::Error;
+            // `ssri_methods!` emits `Result<T, Error>`. Shadow the
+            // verifier's one-argument `Result` alias if the contract imported it.
+            use core::result::Result;
+            ckb_cinnabar_verifier::expand_ssri_methods!(
+                argv: &argv,
+                invalid_method: Error::SSRIMethodsNotFound,
+                invalid_args: Error::SSRIMethodsArgsInvalid,
+                "Process.new_context" => ckb_cinnabar_verifier::ssri::export(&argv, ssri::new_context_handler),
+                "Process.batch" => ckb_cinnabar_verifier::ssri::export(&argv, ssri::batch_handler),
+                "Process.handle" => ckb_cinnabar_verifier::ssri::export(&argv, ssri::handle_handler),
+                "Process.assemble" => ckb_cinnabar_verifier::ssri::export(&argv, ssri::assemble_handler),
+                "Process.init_state" => ckb_cinnabar_verifier::ssri::export(&argv, ssri::init_state_handler),
+            )?
+        };
+        let pipe = ckb_std::syscalls::pipe()?;
+        ckb_std::syscalls::write(pipe.1, &bytes)?;
+        Ok(())
+    }
+}

@@ -180,7 +180,7 @@ fn decide_fee_policy(state: &OrderbookState, orders: &[OpenOrder], mut free: u64
 /// cannot diverge from on-chain Verify (which only sees spent inputs).
 ///
 /// If the spent-subset replan fails because dropping unfilled orders changes
-/// the fee policy (and the original fills no longer clear), the lowest-priority
+/// the fee policy (and the original fills no longer clear), the highest-priority
 /// spent order is excluded and planning restarts from the original window so
 /// alternative fillable orders keep price-time priority.
 pub fn plan_settlement(input: &SettleInput) -> Option<SettlementPlan> {
@@ -259,13 +259,11 @@ pub fn plan_settlement(input: &SettleInput) -> Option<SettlementPlan> {
                         .collect();
                 }
                 None => {
-                    // Fee-policy collapse: exclude the lowest-priority spent
-                    // order (last in feed_seq among the spent subset) and
-                    // restart from the original window.
-                    // Highest priority among the spent subset (earliest time,
-                    // then earliest feed): the fill that won under the
-                    // inflated fee budget but cannot clear once unfilled
-                    // fee-budget occupants are gone.
+                    // Fee-policy collapse: exclude the highest-priority spent
+                    // order (earliest effective_time, then earliest feed_seq
+                    // among the spent subset) and restart from the original
+                    // window. That fill won under the inflated fee budget but
+                    // cannot clear once unfilled fee-budget occupants are gone.
                     let victim_filtered = *sub_indices.iter().min_by_key(|&&i| {
                         (
                             filtered_input.orders[i].effective_time(),

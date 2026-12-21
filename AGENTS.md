@@ -91,17 +91,20 @@ the sequencer can pass stdout through unchanged.
 - **argv:** `argv[1]` = current context bytes (hex), `argv[2]` = serde_molecule
   `IntentionList` (hex) — a single-field table wrapping a dynvec of
   `IntentionCell`. Parameters are hex-encoded because Molecule bytes contain
-  `0x00`. The legacy stdin `HandleRequest` is still accepted when the argv
-  slots are absent.
+  `0x00`. Missing argv slots return `ReadFailed`.
 - **stdout:** updated context as raw bytes
 - **Host:** must run with a real host (`handle_with_host` /
   `handle_argv_with_host`). Residuals (`residual_seq > 0`) are provenance-
   checked via `get_transaction` (syscall 2377): the creating transaction must
   spend this Process's state cell, the output at `out_point.index` must equal
   the live cell, and lineage is walked back to a first order whose confirmation
-  height matches the residual's `order_time`. Unverified residuals are skipped
-  (stay live). Transient host/RPC failure aborts the whole round (errno 5 /
-  `Unavailable`) so the backend can retry — it is **not** treated as missing.
+  height matches the residual's `order_time`. The guest caps the host payload
+  at CKB `MAX_BLOCK_BYTES` (597_000) plus the 24-byte
+  `TransactionQueryResult` wrapper, and rejects a larger length without
+  allocating it. Unverified residuals, and residuals whose creating history is
+  missing or unreadable (oversized / undecodable), are skipped (stay live).
+  Transient host/RPC failure aborts the whole round (errno 5 / `Unavailable`)
+  so the backend can retry — it is **not** treated as missing.
 - **Semantics:** Process classifies / selects Intentions and updates context.
   The sequencer is only an engine — it feeds cells and forwards context; it
   does **not** run business classification. Selected order is the actual feed
@@ -116,8 +119,8 @@ the sequencer can pass stdout through unchanged.
 
 ### `Process.assemble`
 
-- **argv:** `argv[1]` = final context bytes (hex); stdin is only the fallback
-  when the argv slot is absent.
+- **argv:** `argv[1]` = final context bytes (hex). A missing argv slot returns
+  `ReadFailed`.
 - **stdout:** empty = **none** (skip this round); otherwise complete molecule
   `Transaction` (`inputs`, `outputs`, `outputs_data`, `cell_deps`,
   `header_deps`, `witnesses`)

@@ -9,6 +9,7 @@ extern crate alloc;
 use crate::classify::{classify_live_intention_excluding, classify_packed_intention};
 use crate::host::{self, GetTxError, HostCell, TransactionQueryResult};
 use crate::ProcessError;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use cid_intention_filter::{
     decode_intention_list, encode_batch_plan, read_capped_from, BatchPlan, IntentionCell, Order,
@@ -133,8 +134,9 @@ pub fn batch_handler(
 /// Stdout: updated opaque context bytes.
 ///
 /// Residuals are provenance-checked via host `get_transaction` (lineage back
-/// to a first order). Unverified residuals are skipped; transient host errors
-/// abort the round. Requires a real host (`handle_with_host`).
+/// to a first order). Unverified or unreadable residuals are skipped;
+/// transient host errors abort the round. Requires a real host
+/// (`handle_with_host`).
 ///
 /// Selected order = actual feed order for this round. Invalid / non-orderbook
 /// Intentions are not selected and stay live (grill 2.6 / 2.11 / 2.17). Two
@@ -191,21 +193,24 @@ fn is_selectable(cell: &IntentionCell) -> bool {
 const MAX_RESIDUAL_SEQ: u64 = 64;
 
 /// Per-round cache of `get_transaction` results keyed by tx hash.
+///
+/// Values are `Rc` so a cache hit does not clone a chain-legal (~597 KiB)
+/// transaction payload.
 #[derive(Default)]
 struct TxCache {
-    entries: Vec<([u8; 32], TransactionQueryResult)>,
+    entries: Vec<([u8; 32], Rc<TransactionQueryResult>)>,
 }
 
 impl TxCache {
     fn get(
         &mut self,
         tx_hash: &[u8; 32],
-    ) -> core::result::Result<TransactionQueryResult, GetTxError> {
+    ) -> core::result::Result<Rc<TransactionQueryResult>, GetTxError> {
         if let Some((_, hit)) = self.entries.iter().find(|(h, _)| h == tx_hash) {
-            return Ok(hit.clone());
+            return Ok(Rc::clone(hit));
         }
-        let fetched = host::get_transaction(tx_hash)?;
-        self.entries.push((*tx_hash, fetched.clone()));
+        let fetched = Rc::new(host::get_transaction(tx_hash)?);
+        self.entries.push((*tx_hash, Rc::clone(&fetched)));
         Ok(fetched)
     }
 }
@@ -225,7 +230,8 @@ impl TxCache {
 /// Trust boundary: this is an off-chain filter. On-chain `Verify` still
 /// accepts a settlement that a party submits directly, bypassing the
 /// Sequencer. Transient host failures abort the SSRI round
-/// ([`ProcessError::HostQueryFailed`]).
+/// ([`ProcessError::HostQueryFailed`]). Missing or unreadable history skips
+/// the residual so an honest matching round is not permanently stuck.
 fn residual_provenance_cell(
     cell: &IntentionCell,
     cache: &mut TxCache,
@@ -276,7 +282,7 @@ fn verify_residual_lineage(
     let index: u32 = out_point.index().unpack();
     let fetched = match cache.get(&tx_hash) {
         Ok(v) => v,
-        Err(GetTxError::Missing) => return Ok(false),
+        Err(GetTxError::Missing) | Err(GetTxError::Unreadable) => return Ok(false),
         Err(GetTxError::Failed) => return Err(ProcessError::HostQueryFailed),
     };
     let Ok(tx) = Transaction::from_slice(&fetched.transaction) else {
@@ -350,7 +356,7 @@ fn creating_tx_spends_process_state(
         let prev_index: u32 = prev.index().unpack();
         let fetched = match cache.get(&prev_hash) {
             Ok(v) => v,
-            Err(GetTxError::Missing) => continue,
+            Err(GetTxError::Missing) | Err(GetTxError::Unreadable) => continue,
             Err(GetTxError::Failed) => return Err(ProcessError::HostQueryFailed),
         };
         let Ok(prev_tx) = Transaction::from_slice(&fetched.transaction) else {
@@ -390,7 +396,7 @@ fn find_parent_intention(
         let prev_index: u32 = prev.index().unpack();
         let fetched = match cache.get(&prev_hash) {
             Ok(v) => v,
-            Err(GetTxError::Missing) => continue,
+            Err(GetTxError::Missing) | Err(GetTxError::Unreadable) => continue,
             Err(GetTxError::Failed) => return Err(ProcessError::HostQueryFailed),
         };
         let Ok(prev_tx) = Transaction::from_slice(&fetched.transaction) else {
