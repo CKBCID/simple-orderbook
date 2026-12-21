@@ -103,12 +103,16 @@ the sequencer can pass stdout through unchanged.
   `TransactionQueryResult` wrapper, and rejects a larger length without
   allocating it. Lineage hash-checks each creating transaction and caches only
   bounded facts: the block height, a short input list, output lengths and type
-  hashes, and cell copies of at most 2 KiB. The raw payload is dropped before
-  the next fetch, so witnesses, large outputs, and large `outputs_data` are
-  never retained. A creating transaction with a long input or output list is
-  re-read one field at a time. Unverified residuals, and residuals whose
-  creating history is missing or unreadable (oversized / undecodable), are
-  skipped (stay live).
+  hashes, and a cell copy only when both the output and its data are at most
+  2 KiB. A spent parent is kept only under that same bound; a larger parent is
+  decoded from the hash-checked payload and dropped before the next fetch.
+  The round cache holds at most 48 creating transactions and 64 KiB of
+  metadata plus copies. Extra histories are still hash-checked and scanned,
+  but not stored, so high input or output fan-out cannot fill the heap.
+  Witnesses, large outputs, large spent parent cells, and large `outputs_data`
+  are never retained. A long input list is re-read in 32-out-point batches.
+  Unverified residuals, and residuals whose creating history is missing or
+  unreadable (oversized / undecodable), are skipped (stay live).
   Transient host/RPC failure aborts the whole round (errno 5 / `Unavailable`)
   so the backend can retry — it is **not** treated as missing.
 - **Semantics:** Process classifies / selects Intentions and updates context.

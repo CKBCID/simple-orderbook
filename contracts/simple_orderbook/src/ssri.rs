@@ -192,20 +192,25 @@ fn is_selectable(cell: &IntentionCell) -> bool {
 /// Bound on residual lineage depth (and `residual_seq`).
 const MAX_RESIDUAL_SEQ: u64 = 64;
 
-/// Input lists longer than this are walked by re-fetching one out-point at a
-/// time, so a large out-point vector is never retained beside the next payload.
-const MAX_RETAINED_INPUTS: usize = 512;
-/// Output / data blobs larger than this are compared from a fresh fetch and
-/// are never copied into the round cache.
+/// Input lists longer than this are walked in batches by re-fetching, so a
+/// large out-point vector is never retained beside the next payload.
+const MAX_RETAINED_INPUTS: usize = 32;
+/// Out-points copied from one re-fetch when the input list was not retained.
+const INPUT_SCAN_BATCH: usize = 32;
+/// Output / data blobs larger than this are decoded from the raw payload and
+/// are never copied into the round cache or into `ParentHit`.
 const MAX_CACHED_CELL_BYTES: usize = 2048;
 /// Per-output metadata is retained only up to this count. A longer output list
 /// is re-read from the host for the specific index under check.
 const MAX_CACHED_OUTPUTS: usize = 64;
-/// Cap on retained input out-points plus small cell copies across one round.
-const MAX_RETAINED_CACHE_BYTES: usize = 128 * 1024;
+/// Distinct creating transactions retained for one handle/assemble round.
+/// Further histories are still hash-checked, but their facts are not stored.
+const MAX_CACHED_TXS: usize = 48;
+/// Cap on retained cache metadata, input out-points, and small cell copies.
+const MAX_CACHE_BYTES: usize = 64 * 1024;
 
-/// Lineage facts for one output. Bytes are kept only when the cell is small
-/// enough that it could be a live Intention or a compact state cell.
+/// Lineage facts for one output. Bytes are kept only when both the output and
+/// its data are small enough to retain.
 #[derive(Clone)]
 struct CachedOutput {
     output_len: usize,
@@ -230,7 +235,8 @@ struct CachedTx {
 ///
 /// A chain-legal transaction can place ~597 KiB in witnesses, outputs, or
 /// `outputs_data`. The raw payload is hash-checked, reduced to bounded facts,
-/// and dropped before the next fetch.
+/// and dropped before the next fetch. Entry count and metadata bytes are
+/// capped so a high-fan-out history cannot fill the heap.
 #[derive(Default)]
 struct TxCache {
     entries: Vec<([u8; 32], Option<CachedTx>)>,
@@ -246,23 +252,28 @@ impl TxCache {
     }
 
     fn remember(&mut self, tx_hash: [u8; 32], hit: Option<CachedTx>) {
-        if self.cached(&tx_hash).is_none() {
-            if let Some(facts) = &hit {
-                self.retained_bytes = self.retained_bytes.saturating_add(facts.retained_bytes());
-            }
-            self.entries.push((tx_hash, hit));
+        if self.entries.len() >= MAX_CACHED_TXS || self.cached(&tx_hash).is_some() {
+            return;
         }
+        let extra = hit.as_ref().map(CachedTx::retained_bytes).unwrap_or(0);
+        if self.retained_bytes.saturating_add(extra) > MAX_CACHE_BYTES {
+            return;
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(extra);
+        self.entries.push((tx_hash, hit));
     }
 
     fn can_retain(&self, extra: usize) -> bool {
-        self.retained_bytes.saturating_add(extra) <= MAX_RETAINED_CACHE_BYTES
+        self.entries.len() < MAX_CACHED_TXS
+            && self.retained_bytes.saturating_add(extra) <= MAX_CACHE_BYTES
     }
 }
 
 impl CachedTx {
     fn retained_bytes(&self) -> usize {
-        let mut total = self.inputs.len().saturating_mul(36);
+        let mut total = 64usize.saturating_add(self.inputs.len().saturating_mul(36));
         for output in &self.outputs {
+            total = total.saturating_add(48);
             total = total.saturating_add(
                 output
                     .output
@@ -326,35 +337,37 @@ fn extract_cached_tx(
             inputs.push(input.previous_output().to_entity());
         }
     }
-    let outputs_complete =
-        output_len <= MAX_CACHED_OUTPUTS && output_len == raw.outputs_data().len();
-    let mut outputs = Vec::new();
     let mut retained = if inputs_complete { input_bytes } else { 0 };
+    let output_meta_bytes = output_len.saturating_mul(48);
+    let outputs_complete = output_len <= MAX_CACHED_OUTPUTS
+        && output_len == raw.outputs_data().len()
+        && cache.can_retain(retained.saturating_add(output_meta_bytes));
+    let mut outputs = Vec::new();
+    if outputs_complete {
+        retained = retained.saturating_add(output_meta_bytes);
+    }
     if outputs_complete {
         for (i, output) in raw.outputs().iter().enumerate() {
             let data = raw.outputs_data().get(i).expect("bounded");
             let cell_len = output.as_slice().len();
             let data_len = data.raw_data().len();
-            let keep_output = cell_len <= MAX_CACHED_CELL_BYTES
-                && cache.can_retain(retained.saturating_add(cell_len));
-            let keep_data = data_len <= MAX_CACHED_CELL_BYTES
+            let keep = cell_len <= MAX_CACHED_CELL_BYTES
+                && data_len <= MAX_CACHED_CELL_BYTES
                 && cache.can_retain(
                     retained
-                        .saturating_add(if keep_output { cell_len } else { 0 })
+                        .saturating_add(48)
+                        .saturating_add(cell_len)
                         .saturating_add(data_len),
                 );
-            if keep_output {
-                retained = retained.saturating_add(cell_len);
-            }
-            if keep_data {
-                retained = retained.saturating_add(data_len);
+            if keep {
+                retained = retained.saturating_add(cell_len).saturating_add(data_len);
             }
             outputs.push(CachedOutput {
                 output_len: cell_len,
                 data_len,
                 type_hash: output_type_hash(&output),
-                output: keep_output.then(|| output.to_entity()),
-                data: keep_data.then(|| data.raw_data().to_vec()),
+                output: keep.then(|| output.to_entity()),
+                data: keep.then(|| data.raw_data().to_vec()),
             });
         }
     }
@@ -392,80 +405,49 @@ fn load_cached_tx(
     Ok(Some(facts))
 }
 
-/// Read one previous out-point. Oversized input lists are not retained, so the
-/// creating transaction is re-fetched and dropped before the caller continues.
-fn creating_input(
+fn cell_fits_cache(output_len: usize, data_len: usize) -> bool {
+    output_len <= MAX_CACHED_CELL_BYTES && data_len <= MAX_CACHED_CELL_BYTES
+}
+
+/// Copy one batch of previous out-points. A retained input list is served from
+/// the cache. A longer list is re-fetched once per batch and dropped before the
+/// caller inspects the spent cells, so the creating payload is never held
+/// beside the next `get_transaction` allocation.
+fn creating_input_batch(
     cache: &mut TxCache,
     tx_hash: &[u8; 32],
-    index: usize,
-) -> core::result::Result<Option<OutPoint>, ProcessError> {
+    start: usize,
+    input_len: usize,
+) -> core::result::Result<Option<Vec<OutPoint>>, ProcessError> {
+    if start >= input_len {
+        return Ok(Some(Vec::new()));
+    }
+    let end = start.saturating_add(INPUT_SCAN_BATCH).min(input_len);
     let Some(facts) = load_cached_tx(cache, tx_hash)? else {
         return Ok(None);
     };
-    if index >= facts.input_len {
+    if facts.input_len != input_len || end > facts.input_len {
         return Ok(None);
     }
     if facts.inputs_complete {
-        return Ok(facts.inputs.get(index).cloned());
+        return Ok(Some(facts.inputs[start..end].to_vec()));
     }
     with_verified_tx(tx_hash, |_, reader| {
-        reader
-            .raw()
-            .inputs()
-            .get(index)
-            .map(|input| input.previous_output().to_entity())
-    })
-    .map(|hit| hit.flatten())
-}
-
-struct OutputView {
-    type_hash: Option<[u8; 32]>,
-    output: Option<CellOutput>,
-    data: Option<Vec<u8>>,
-}
-
-/// Resolve one creating-tx output. Small cells may come from the cache. A cell
-/// that was too large to retain is copied for this lookup only; the raw payload
-/// is dropped before this returns, and the copy is not stored in the cache.
-fn creating_output(
-    cache: &mut TxCache,
-    tx_hash: &[u8; 32],
-    index: usize,
-) -> core::result::Result<Option<OutputView>, ProcessError> {
-    let Some(facts) = load_cached_tx(cache, tx_hash)? else {
-        return Ok(None);
-    };
-    if index >= facts.output_len {
-        return Ok(None);
-    }
-    if facts.outputs_complete {
-        let Some(cached) = facts.outputs.get(index) else {
-            return Ok(None);
-        };
-        if cached.output.is_some() && cached.data.is_some() {
-            return Ok(Some(OutputView {
-                type_hash: cached.type_hash,
-                output: cached.output.clone(),
-                data: cached.data.clone(),
-            }));
+        let inputs = reader.raw().inputs();
+        let mut batch = Vec::with_capacity(end - start);
+        for index in start..end {
+            let input = inputs.get(index)?;
+            batch.push(input.previous_output().to_entity());
         }
-    }
-    with_verified_tx(tx_hash, |_, reader| {
-        let raw = reader.raw();
-        let output = raw.outputs().get(index)?;
-        let data = raw.outputs_data().get(index)?;
-        Some(OutputView {
-            type_hash: output_type_hash(&output),
-            output: Some(output.to_entity()),
-            data: Some(data.raw_data().to_vec()),
-        })
+        Some(batch)
     })
     .map(|hit| hit.flatten())
 }
 
 /// Byte-for-byte match of a live cell against its creating output.
 ///
-/// Large blobs are compared from the raw payload and are not retained.
+/// A cache miss hash-checks the creating transaction once and compares from
+/// that payload. Large blobs are never retained.
 fn creating_output_matches(
     cache: &mut TxCache,
     tx_hash: &[u8; 32],
@@ -473,35 +455,230 @@ fn creating_output_matches(
     output: &CellOutput,
     data: &[u8],
 ) -> core::result::Result<bool, ProcessError> {
-    let Some(facts) = load_cached_tx(cache, tx_hash)? else {
-        return Ok(false);
-    };
-    if index >= facts.output_len {
-        return Ok(false);
-    }
-    if facts.outputs_complete {
-        if let Some(cached) = facts.outputs.get(index) {
-            if cached.output_len != output.as_slice().len() || cached.data_len != data.len() {
-                return Ok(false);
-            }
-            if let (Some(cached_output), Some(cached_data)) = (&cached.output, &cached.data) {
-                return Ok(
-                    cached_output.as_slice() == output.as_slice() && cached_data.as_slice() == data
-                );
+    if let Some(facts) = cache.cached(tx_hash) {
+        let Some(facts) = facts else {
+            return Ok(false);
+        };
+        if index >= facts.output_len {
+            return Ok(false);
+        }
+        if facts.outputs_complete {
+            if let Some(cached) = facts.outputs.get(index) {
+                if cached.output_len != output.as_slice().len() || cached.data_len != data.len() {
+                    return Ok(false);
+                }
+                if let (Some(cached_output), Some(cached_data)) = (&cached.output, &cached.data) {
+                    return Ok(cached_output.as_slice() == output.as_slice()
+                        && cached_data.as_slice() == data);
+                }
             }
         }
+        let matched = with_verified_tx(tx_hash, |_, reader| {
+            output_bytes_match(reader, index, output, data)
+        })?;
+        return Ok(matched.unwrap_or(false));
     }
-    let matched = with_verified_tx(tx_hash, |_, reader| {
-        let raw = reader.raw();
-        let Some(created) = raw.outputs().get(index) else {
-            return false;
-        };
-        let Some(created_data) = raw.outputs_data().get(index) else {
-            return false;
-        };
-        created.as_slice() == output.as_slice() && created_data.raw_data().as_ref() == data
+    let compared = with_verified_tx(tx_hash, |block_number, reader| {
+        let facts = extract_cached_tx(cache, block_number, reader);
+        let matched = index < facts.output_len && output_bytes_match(reader, index, output, data);
+        (facts, matched)
     })?;
-    Ok(matched.unwrap_or(false))
+    let Some((facts, matched)) = compared else {
+        cache.remember(*tx_hash, None);
+        return Ok(false);
+    };
+    cache.remember(*tx_hash, Some(facts));
+    Ok(matched)
+}
+
+fn output_bytes_match(
+    reader: TransactionReader<'_>,
+    index: usize,
+    output: &CellOutput,
+    data: &[u8],
+) -> bool {
+    let raw = reader.raw();
+    let Some(created) = raw.outputs().get(index) else {
+        return false;
+    };
+    let Some(created_data) = raw.outputs_data().get(index) else {
+        return false;
+    };
+    created.as_slice() == output.as_slice() && created_data.raw_data().as_ref() == data
+}
+
+struct SpentInspect {
+    type_hash: Option<[u8; 32]>,
+    parent: Option<ParentHit>,
+}
+
+/// Inspect one spent output for the state-cell check and, when requested, the
+/// parent match. Small cells are matched from cached copies. A large cell is
+/// decoded from one hash-checked fetch; its bytes are dropped before return.
+fn inspect_spent_output(
+    cache: &mut TxCache,
+    tx_hash: &[u8; 32],
+    index: usize,
+    out_point: &OutPoint,
+    child_asset: [u8; 32],
+    child_cid: &CidArgs,
+    child_payload: &simple_orderbook_policy::PayloadV0,
+    want_parent: bool,
+) -> core::result::Result<Option<SpentInspect>, ProcessError> {
+    if let Some(facts) = cache.cached(tx_hash) {
+        let Some(facts) = facts else {
+            return Ok(None);
+        };
+        if index >= facts.output_len {
+            return Ok(None);
+        }
+        if facts.outputs_complete {
+            let Some(cached) = facts.outputs.get(index) else {
+                return Ok(None);
+            };
+            if let (Some(output), Some(_data)) = (&cached.output, &cached.data) {
+                let parent = if want_parent {
+                    match_parent_cell(
+                        &output.lock().args().raw_data(),
+                        cached.type_hash.unwrap_or(CKB_TYPE_HASH),
+                        child_asset,
+                        child_cid,
+                        child_payload,
+                        facts.block_number,
+                    )
+                    .map(|(cid, payload)| ParentHit {
+                        output: Some(output.clone()),
+                        data: cached.data.clone(),
+                        out_point: out_point.clone(),
+                        cid: Some(cid.clone()),
+                        payload,
+                        confirm_height: facts.block_number,
+                        asset_hash: child_asset,
+                        process_type_hash: cid.process_type_hash,
+                    })
+                } else {
+                    None
+                };
+                return Ok(Some(SpentInspect {
+                    type_hash: cached.type_hash,
+                    parent,
+                }));
+            }
+            if !want_parent {
+                return Ok(Some(SpentInspect {
+                    type_hash: cached.type_hash,
+                    parent: None,
+                }));
+            }
+        }
+        return inspect_spent_from_host(
+            tx_hash,
+            index,
+            out_point,
+            child_asset,
+            child_cid,
+            child_payload,
+            want_parent,
+        );
+    }
+    let inspected = with_verified_tx(tx_hash, |block_number, reader| {
+        let facts = extract_cached_tx(cache, block_number, reader);
+        let spent = read_spent_inspect(
+            reader,
+            block_number,
+            index,
+            out_point,
+            child_asset,
+            child_cid,
+            child_payload,
+            want_parent,
+        );
+        (facts, spent)
+    })?;
+    let Some((facts, spent)) = inspected else {
+        cache.remember(*tx_hash, None);
+        return Ok(None);
+    };
+    cache.remember(*tx_hash, Some(facts));
+    Ok(spent)
+}
+
+fn inspect_spent_from_host(
+    tx_hash: &[u8; 32],
+    index: usize,
+    out_point: &OutPoint,
+    child_asset: [u8; 32],
+    child_cid: &CidArgs,
+    child_payload: &simple_orderbook_policy::PayloadV0,
+    want_parent: bool,
+) -> core::result::Result<Option<SpentInspect>, ProcessError> {
+    with_verified_tx(tx_hash, |block_number, reader| {
+        read_spent_inspect(
+            reader,
+            block_number,
+            index,
+            out_point,
+            child_asset,
+            child_cid,
+            child_payload,
+            want_parent,
+        )
+    })
+    .map(|hit| hit.flatten())
+}
+
+fn read_spent_inspect(
+    reader: TransactionReader<'_>,
+    block_number: u64,
+    index: usize,
+    out_point: &OutPoint,
+    child_asset: [u8; 32],
+    child_cid: &CidArgs,
+    child_payload: &simple_orderbook_policy::PayloadV0,
+    want_parent: bool,
+) -> Option<SpentInspect> {
+    let raw = reader.raw();
+    let output = raw.outputs().get(index)?;
+    raw.outputs_data().get(index)?;
+    let type_hash = output_type_hash(&output);
+    let parent = if want_parent {
+        let asset = type_hash.unwrap_or(CKB_TYPE_HASH);
+        match_parent_cell(
+            &output.lock().args().raw_data(),
+            asset,
+            child_asset,
+            child_cid,
+            child_payload,
+            block_number,
+        )
+        .map(|(cid, payload)| {
+            let output_len = output.as_slice().len();
+            let data_len = raw
+                .outputs_data()
+                .get(index)
+                .map(|data| data.raw_data().len())
+                .unwrap_or(0);
+            let keep = cell_fits_cache(output_len, data_len);
+            ParentHit {
+                output: keep.then(|| output.to_entity()),
+                data: keep.then(|| {
+                    raw.outputs_data()
+                        .get(index)
+                        .map(|data| data.raw_data().to_vec())
+                        .unwrap_or_default()
+                }),
+                out_point: out_point.clone(),
+                cid: keep.then_some(cid.clone()),
+                payload,
+                confirm_height: block_number,
+                asset_hash: asset,
+                process_type_hash: cid.process_type_hash,
+            }
+        })
+    } else {
+        None
+    };
+    Some(SpentInspect { type_hash, parent })
 }
 
 /// Residual provenance (audit P1 on simple-orderbook#2), checked off-chain.
@@ -585,7 +762,7 @@ fn verify_residual_lineage(
         &tx_hash,
         created_tx.input_len,
         &cid.process_type_hash,
-        output,
+        child_asset_hash(output),
         cid,
         payload,
         cache,
@@ -602,25 +779,115 @@ fn verify_residual_lineage(
     if parent.payload.residual_seq == 0 {
         return Ok(parent.payload.order_time == 0 && payload.order_time == parent.confirm_height);
     }
-    // Parent residual: recurse.
-    verify_residual_lineage(
-        &parent.output,
-        &parent.data,
-        &parent.out_point,
-        &parent.cid,
-        &parent.payload,
-        cache,
-        depth + 1,
-    )
+    // Parent residual: recurse. Large parent cells are re-read from their
+    // creating transaction instead of being carried across the next fetch.
+    continue_parent_lineage(&parent, cache, depth + 1)
 }
 
 struct ParentHit {
-    output: CellOutput,
-    data: Vec<u8>,
+    output: Option<CellOutput>,
+    data: Option<Vec<u8>>,
     out_point: OutPoint,
-    cid: CidArgs,
+    cid: Option<CidArgs>,
     payload: simple_orderbook_policy::PayloadV0,
     confirm_height: u64,
+    asset_hash: [u8; 32],
+    process_type_hash: [u8; 32],
+}
+
+fn continue_parent_lineage(
+    parent: &ParentHit,
+    cache: &mut TxCache,
+    depth: u64,
+) -> core::result::Result<bool, ProcessError> {
+    if let (Some(output), Some(data), Some(cid)) = (
+        parent.output.as_ref(),
+        parent.data.as_ref(),
+        parent.cid.as_ref(),
+    ) {
+        return verify_residual_lineage(
+            output,
+            data,
+            &parent.out_point,
+            cid,
+            &parent.payload,
+            cache,
+            depth,
+        );
+    }
+    verify_large_parent_lineage(parent, cache, depth)
+}
+
+/// Continue lineage for a parent whose creating cell was too large to retain.
+/// The creating transaction is hash-checked and decoded from slices. Large
+/// output or data bytes are dropped before the input scan fetches again.
+fn verify_large_parent_lineage(
+    parent: &ParentHit,
+    cache: &mut TxCache,
+    depth: u64,
+) -> core::result::Result<bool, ProcessError> {
+    if depth > MAX_RESIDUAL_SEQ {
+        return Ok(false);
+    }
+    let tx_hash: [u8; 32] = parent.out_point.tx_hash().unpack();
+    let index: u32 = parent.out_point.index().unpack();
+    let decoded = with_verified_tx(&tx_hash, |_, reader| {
+        let raw = reader.raw();
+        let output = raw.outputs().get(index as usize)?;
+        raw.outputs_data().get(index as usize)?;
+        let cid = CidArgs::decode(&output.lock().args().raw_data()).ok()?;
+        let payload = simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data).ok()?;
+        let asset = match output.type_().to_opt() {
+            Some(t) => t.calc_script_hash().unpack(),
+            None => CKB_TYPE_HASH,
+        };
+        Some((cid, payload, asset))
+    })?;
+    let Some((cid, payload, asset_hash)) = decoded.flatten() else {
+        return Ok(false);
+    };
+    if payload.residual_seq != parent.payload.residual_seq
+        || payload.order_time != parent.payload.order_time
+        || asset_hash != parent.asset_hash
+        || cid.process_type_hash != parent.process_type_hash
+    {
+        return Ok(false);
+    }
+    let Some(created_tx) = load_cached_tx(cache, &tx_hash)? else {
+        return Ok(false);
+    };
+    let Some((spends_state, next)) = scan_creating_inputs(
+        &tx_hash,
+        created_tx.input_len,
+        &cid.process_type_hash,
+        asset_hash,
+        &cid,
+        &payload,
+        cache,
+    )?
+    else {
+        return Ok(false);
+    };
+    finish_parent_scan(parent, spends_state, next, cache, depth)
+}
+
+fn finish_parent_scan(
+    parent: &ParentHit,
+    spends_state: bool,
+    next: Option<ParentHit>,
+    cache: &mut TxCache,
+    depth: u64,
+) -> core::result::Result<bool, ProcessError> {
+    if !spends_state {
+        return Ok(false);
+    }
+    let Some(next) = next else {
+        return Ok(false);
+    };
+    if next.payload.residual_seq == 0 {
+        return Ok(next.payload.order_time == 0 && parent.payload.order_time == next.confirm_height);
+    }
+    continue_parent_lineage(&next, cache, depth + 1)
 }
 
 fn child_asset_hash(output: &CellOutput) -> [u8; 32] {
@@ -630,80 +897,101 @@ fn child_asset_hash(output: &CellOutput) -> [u8; 32] {
     }
 }
 
+fn parent_terms_match(
+    parent_payload: &simple_orderbook_policy::PayloadV0,
+    child_payload: &simple_orderbook_policy::PayloadV0,
+    confirm_height: u64,
+) -> bool {
+    let seq_ok = parent_payload
+        .residual_seq
+        .checked_add(1)
+        .map(|s| s == child_payload.residual_seq)
+        .unwrap_or(false);
+    let terms_ok = parent_payload.target == child_payload.target
+        && parent_payload.price == child_payload.price
+        && parent_payload.slippage_bps == child_payload.slippage_bps;
+    if !seq_ok || !terms_ok {
+        return false;
+    }
+    let expected_time = if parent_payload.order_time != 0 {
+        Some(parent_payload.order_time)
+    } else if parent_payload.residual_seq == 0 {
+        Some(confirm_height)
+    } else {
+        None
+    };
+    expected_time == Some(child_payload.order_time)
+}
+
+fn match_parent_cell(
+    output_lock_args: &[u8],
+    asset_hash: [u8; 32],
+    child_asset: [u8; 32],
+    child_cid: &CidArgs,
+    child_payload: &simple_orderbook_policy::PayloadV0,
+    confirm_height: u64,
+) -> Option<(CidArgs, simple_orderbook_policy::PayloadV0)> {
+    let parent_cid = CidArgs::decode(output_lock_args).ok()?;
+    if parent_cid.process_type_hash != child_cid.process_type_hash
+        || parent_cid.entry.user_lock != child_cid.entry.user_lock
+        || asset_hash != child_asset
+    {
+        return None;
+    }
+    let parent_payload =
+        simple_orderbook_policy::decode_payload_v0(&parent_cid.entry.payload.data).ok()?;
+    if !parent_terms_match(&parent_payload, child_payload, confirm_height) {
+        return None;
+    }
+    Some((parent_cid, parent_payload))
+}
+
 fn scan_creating_inputs(
     tx_hash: &[u8; 32],
     input_len: usize,
     process_type_hash: &[u8; 32],
-    child_output: &CellOutput,
+    child_asset: [u8; 32],
     child_cid: &CidArgs,
     child_payload: &simple_orderbook_policy::PayloadV0,
     cache: &mut TxCache,
 ) -> core::result::Result<Option<(bool, Option<ParentHit>)>, ProcessError> {
-    let child_asset = child_asset_hash(child_output);
     let mut spends_state = false;
     let mut parent = None;
-    for i in 0..input_len {
-        let Some(prev) = creating_input(cache, tx_hash, i)? else {
+    let mut index = 0usize;
+    while index < input_len {
+        let Some(batch) = creating_input_batch(cache, tx_hash, index, input_len)? else {
             return Ok(None);
         };
-        let prev_hash: [u8; 32] = prev.tx_hash().unpack();
-        let prev_index: u32 = prev.index().unpack();
-        let Some(prev_tx) = load_cached_tx(cache, &prev_hash)? else {
-            continue;
-        };
-        let Some(prev_out) = creating_output(cache, &prev_hash, prev_index as usize)? else {
-            continue;
-        };
-        if !spends_state && prev_out.type_hash.as_ref() == Some(process_type_hash) {
-            spends_state = true;
+        if batch.is_empty() {
+            return Ok(None);
         }
-        if parent.is_none() {
-            let (Some(out), Some(data)) = (prev_out.output.as_ref(), prev_out.data.as_ref()) else {
+        for prev in batch {
+            let prev_hash: [u8; 32] = prev.tx_hash().unpack();
+            let prev_index: u32 = prev.index().unpack();
+            let Some(spent) = inspect_spent_output(
+                cache,
+                &prev_hash,
+                prev_index as usize,
+                &prev,
+                child_asset,
+                child_cid,
+                child_payload,
+                parent.is_none(),
+            )?
+            else {
+                index = index.saturating_add(1);
                 continue;
             };
-            if let Ok(parent_cid) = CidArgs::decode(&out.lock().args().raw_data()) {
-                if parent_cid.process_type_hash == child_cid.process_type_hash
-                    && parent_cid.entry.user_lock == child_cid.entry.user_lock
-                {
-                    if let Ok(parent_payload) =
-                        simple_orderbook_policy::decode_payload_v0(&parent_cid.entry.payload.data)
-                    {
-                        let seq_ok = parent_payload
-                            .residual_seq
-                            .checked_add(1)
-                            .map(|s| s == child_payload.residual_seq)
-                            .unwrap_or(false);
-                        let terms_ok = parent_payload.target == child_payload.target
-                            && parent_payload.price == child_payload.price
-                            && parent_payload.slippage_bps == child_payload.slippage_bps;
-                        if seq_ok && terms_ok {
-                            let out = out.clone();
-                            if child_asset_hash(&out) == child_asset {
-                                let expected_time = if parent_payload.order_time != 0 {
-                                    Some(parent_payload.order_time)
-                                } else if parent_payload.residual_seq == 0 {
-                                    Some(prev_tx.block_number)
-                                } else {
-                                    None
-                                };
-                                if expected_time == Some(child_payload.order_time) {
-                                    parent = Some(ParentHit {
-                                        output: out,
-                                        data: data.clone(),
-                                        out_point: prev.clone(),
-                                        cid: parent_cid,
-                                        payload: parent_payload,
-                                        confirm_height: prev_tx.block_number,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
+            if !spends_state && spent.type_hash.as_ref() == Some(process_type_hash) {
+                spends_state = true;
             }
-        }
-        if spends_state && parent.is_some() {
-            break;
+            if parent.is_none() {
+                parent = spent.parent;
+            }
+            index = index.saturating_add(1);
+            if spends_state && parent.is_some() {
+                return Ok(Some((spends_state, parent)));
+            }
         }
     }
     Ok(Some((spends_state, parent)))

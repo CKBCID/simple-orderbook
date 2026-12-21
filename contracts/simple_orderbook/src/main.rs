@@ -52,10 +52,14 @@ struct Context;
 // `get_transaction` payload (up to 597_024 bytes; buddy-rounded to 1 MiB).
 // Lineage hash-checks each creating transaction, keeps only bounded facts
 // (block height, short input lists, output lengths / type hashes, and cell
-// copies no larger than 2 KiB), and drops the raw payload before the next
-// fetch. Witnesses, large outputs, and large `outputs_data` are never retained.
-// Oversized input or output lists are re-read one field at a time after that
-// drop. Peak usage is one raw 1 MiB payload plus a cache capped at 128 KiB.
+// copies only when both the output and its data are at most 2 KiB), and drops
+// the raw payload before the next fetch. A spent parent cell is never cloned
+// into the lineage hit unless that same 2 KiB bound holds. Cache entries are
+// capped at 48 and retained metadata plus copies at 64 KiB; further histories
+// are still hash-checked and scanned, but not stored. Witnesses, large
+// outputs, large spent parent cells, and large `outputs_data` are never
+// retained. Oversized input lists are re-read in 32-out-point batches after
+// that drop. Peak usage is one raw 1 MiB payload plus the 64 KiB cache.
 // 2560 KiB covers those blocks, while the ELF image + 1 MiB stack still fit
 // in 4 MiB.
 const GUEST_FIXED_HEAP: usize = 4 * 1024;

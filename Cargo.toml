@@ -36,20 +36,3 @@ lto = true
 opt-level = 's'
 overflow-checks = true
 strip = true
-
-# Residual lineage hashes and walks chain-legal creating transactions that can
-# approach MAX_BLOCK_BYTES. The contract stays at opt-level 's'; these crates
-# are the ones whose size-optimized code pushed a two-residual handle past the
-# offline executor's 70M cycle budget.
-[profile.release.package.blake2b-ref]
-opt-level = 3
-[profile.release.package.ckb-hash]
-opt-level = 3
-[profile.release.package.ckb-gen-types]
-opt-level = 3
-[profile.release.package.molecule]
-opt-level = 3
-[profile.release.package.ckb-std]
-opt-level = 3
-[profile.release.package.buddy-alloc]
-opt-level = 3
