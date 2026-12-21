@@ -134,53 +134,70 @@ fn syscall_get_transaction(buf: &mut [u8], hash: &[u8; 32]) -> LoadResult {
     }
 }
 
-fn decode_tx_result(bytes: &[u8]) -> Result<TransactionQueryResult, GetTxError> {
-    if bytes.is_empty() || bytes.len() > MAX_TRANSACTION_BYTES {
-        return Err(GetTxError::Unreadable);
-    }
-    serde_molecule::from_slice(bytes, false).map_err(|_| GetTxError::Unreadable)
-}
-
 fn read_u32(bytes: &[u8], offset: usize) -> Result<usize, GetTxError> {
     let end = offset.checked_add(4).ok_or(GetTxError::Unreadable)?;
     let slice = bytes.get(offset..end).ok_or(GetTxError::Unreadable)?;
     Ok(u32::from_le_bytes(slice.try_into().map_err(|_| GetTxError::Unreadable)?) as usize)
 }
 
-/// Decode a large `TransactionQueryResult` in the load buffer itself.
+/// Canonical 2-field `TransactionQueryResult` table:
+/// header 12 + `block_number` 8 + `Bytes` length 4 + payload.
 ///
-/// ckb-std's buddy allocator rounds each request up to a power of two, so a
-/// chain-legal ~597 KiB payload occupies a 1 MiB block. Copying that payload
-/// out of the load buffer would need a second 1 MiB block and exhaust the
-/// guest heap. Draining the table header keeps a single allocation.
-fn decode_tx_result_owned(mut data: Vec<u8>) -> Result<TransactionQueryResult, GetTxError> {
-    if data.is_empty() || data.len() > MAX_TRANSACTION_BYTES {
+/// Matches `serde_molecule::from_slice(..., false)` for the host encoder, and
+/// rejects any looser table (extra fields, non-canonical offsets, or a
+/// `block_number` field that is not exactly 8 bytes).
+fn parse_canonical_tx_query(bytes: &[u8]) -> Result<(u64, usize, usize), GetTxError> {
+    if bytes.len() < TX_QUERY_RESULT_OVERHEAD || bytes.len() > MAX_TRANSACTION_BYTES {
         return Err(GetTxError::Unreadable);
     }
-    let total = read_u32(&data, 0)?;
-    if total != data.len() || data.len() < TX_QUERY_RESULT_OVERHEAD {
+    let total = read_u32(bytes, 0)?;
+    if total != bytes.len() {
         return Err(GetTxError::Unreadable);
     }
-    let off_number = read_u32(&data, 4)?;
-    let off_tx = read_u32(&data, 8)?;
-    if off_number < 12 || off_tx < off_number.saturating_add(8) {
+    let off_number = read_u32(bytes, 4)?;
+    let off_tx = read_u32(bytes, 8)?;
+    // first_offset / 4 - 1 == 2 fields ⇒ first offset must be 12.
+    if off_number != 12 || off_tx != 20 || bytes.len() < 24 {
         return Err(GetTxError::Unreadable);
     }
-    let number_end = off_number.checked_add(8).ok_or(GetTxError::Unreadable)?;
-    let number_bytes = data
-        .get(off_number..number_end)
-        .ok_or(GetTxError::Unreadable)?;
+    let number_bytes = bytes.get(12..20).ok_or(GetTxError::Unreadable)?;
     let block_number = u64::from_le_bytes(
         number_bytes
             .try_into()
             .map_err(|_| GetTxError::Unreadable)?,
     );
-    let tx_len = read_u32(&data, off_tx)?;
-    let tx_start = off_tx.checked_add(4).ok_or(GetTxError::Unreadable)?;
+    let tx_len = read_u32(bytes, 20)?;
+    let tx_start: usize = 24;
     let tx_end = tx_start.checked_add(tx_len).ok_or(GetTxError::Unreadable)?;
-    if tx_len == 0 || tx_end != data.len() {
+    if tx_len == 0 || tx_end != bytes.len() {
         return Err(GetTxError::Unreadable);
     }
+    Ok((block_number, tx_start, tx_end))
+}
+
+fn decode_tx_result(bytes: &[u8]) -> Result<TransactionQueryResult, GetTxError> {
+    let (block_number, tx_start, tx_end) = parse_canonical_tx_query(bytes)?;
+    // Keep the `<= 4096` path aligned with serde_molecule as well: a payload
+    // that the canonical parser accepts must also round-trip through serde.
+    let serde_decoded: TransactionQueryResult =
+        serde_molecule::from_slice(bytes, false).map_err(|_| GetTxError::Unreadable)?;
+    if serde_decoded.block_number != block_number
+        || serde_decoded.transaction.as_slice() != &bytes[tx_start..tx_end]
+    {
+        return Err(GetTxError::Unreadable);
+    }
+    Ok(serde_decoded)
+}
+
+/// Decode a large `TransactionQueryResult` in the load buffer itself.
+///
+/// ckb-std's buddy allocator rounds each request up to a power of two, so a
+/// chain-legal ~597 KiB payload occupies a 1 MiB block. Copying that payload
+/// out of the load buffer would need a second 1 MiB block. Draining the table
+/// header keeps a single allocation. Validation is the same canonical 2-field
+/// table required by [`parse_canonical_tx_query`].
+fn decode_tx_result_owned(mut data: Vec<u8>) -> Result<TransactionQueryResult, GetTxError> {
+    let (block_number, tx_start, _) = parse_canonical_tx_query(&data)?;
     data.drain(..tx_start);
     Ok(TransactionQueryResult {
         block_number,
@@ -197,7 +214,8 @@ fn decode_tx_result_owned(mut data: Vec<u8>) -> Result<TransactionQueryResult, G
 ///
 /// Allocation stays bounded: a length above [`MAX_TRANSACTION_BYTES`] is
 /// rejected without allocating that buffer. Large payloads are decoded in
-/// the load buffer so the guest heap keeps a single copy.
+/// the load buffer so the guest heap keeps a single raw copy, which the
+/// lineage cache then drops after extracting inputs and outputs.
 pub fn get_transaction(tx_hash: &[u8; 32]) -> Result<TransactionQueryResult, GetTxError> {
     let mut buf = [0u8; 4096];
     match syscall_get_transaction(&mut buf, tx_hash) {

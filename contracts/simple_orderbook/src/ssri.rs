@@ -7,9 +7,8 @@
 extern crate alloc;
 
 use crate::classify::{classify_live_intention_excluding, classify_packed_intention};
-use crate::host::{self, GetTxError, HostCell, TransactionQueryResult};
+use crate::host::{self, GetTxError, HostCell};
 use crate::ProcessError;
-use alloc::rc::Rc;
 use alloc::vec::Vec;
 use cid_intention_filter::{
     decode_intention_list, encode_batch_plan, read_capped_from, BatchPlan, IntentionCell, Order,
@@ -22,6 +21,7 @@ use ckb_ssri_std::indexer::{
 };
 use ckb_std::ckb_types::packed::{
     Byte32, Bytes, CellInput, CellOutput, OutPoint, RawTransaction, Script, Transaction,
+    TransactionReader,
 };
 use ckb_std::ckb_types::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -192,26 +192,68 @@ fn is_selectable(cell: &IntentionCell) -> bool {
 /// Bound on residual lineage depth (and `residual_seq`).
 const MAX_RESIDUAL_SEQ: u64 = 64;
 
-/// Per-round cache of `get_transaction` results keyed by tx hash.
+/// Lineage fields extracted from one creating transaction.
 ///
-/// Values are `Rc` so a cache hit does not clone a chain-legal (~597 KiB)
-/// transaction payload.
+/// Witness-padded transactions can approach CKB `MAX_BLOCK_BYTES`. The guest
+/// heap cannot keep two such raw payloads alive, so the cache stores only the
+/// inputs / outputs / data needed for residual provenance.
+#[derive(Clone)]
+struct TxView {
+    block_number: u64,
+    inputs: Vec<OutPoint>,
+    outputs: Vec<CellOutput>,
+    outputs_data: Vec<Vec<u8>>,
+}
+
+impl TxView {
+    fn from_packed(expected_hash: &[u8; 32], block_number: u64, packed: &[u8]) -> Option<Self> {
+        let reader = TransactionReader::from_slice(packed).ok()?;
+        let actual: [u8; 32] = reader.calc_tx_hash().unpack();
+        if &actual != expected_hash {
+            return None;
+        }
+        let raw = reader.raw();
+        let mut inputs = Vec::with_capacity(raw.inputs().len());
+        for input in raw.inputs().iter() {
+            inputs.push(input.previous_output().to_entity());
+        }
+        let mut outputs = Vec::with_capacity(raw.outputs().len());
+        for output in raw.outputs().iter() {
+            outputs.push(output.to_entity());
+        }
+        let mut outputs_data = Vec::with_capacity(raw.outputs_data().len());
+        for data in raw.outputs_data().iter() {
+            outputs_data.push(data.raw_data().to_vec());
+        }
+        Some(Self {
+            block_number,
+            inputs,
+            outputs,
+            outputs_data,
+        })
+    }
+}
+
+/// Per-round cache of extracted creating-tx views keyed by tx hash.
 #[derive(Default)]
 struct TxCache {
-    entries: Vec<([u8; 32], Rc<TransactionQueryResult>)>,
+    entries: Vec<([u8; 32], Option<TxView>)>,
 }
 
 impl TxCache {
-    fn get(
-        &mut self,
-        tx_hash: &[u8; 32],
-    ) -> core::result::Result<Rc<TransactionQueryResult>, GetTxError> {
+    /// `Ok(None)` means the history is missing, unreadable, or fails hash /
+    /// molecule checks. Transient host failure stays [`GetTxError::Failed`].
+    fn get(&mut self, tx_hash: &[u8; 32]) -> core::result::Result<Option<TxView>, GetTxError> {
         if let Some((_, hit)) = self.entries.iter().find(|(h, _)| h == tx_hash) {
-            return Ok(Rc::clone(hit));
+            return Ok(hit.clone());
         }
-        let fetched = Rc::new(host::get_transaction(tx_hash)?);
-        self.entries.push((*tx_hash, Rc::clone(&fetched)));
-        Ok(fetched)
+        let view = match host::get_transaction(tx_hash) {
+            Ok(fetched) => TxView::from_packed(tx_hash, fetched.block_number, &fetched.transaction),
+            Err(GetTxError::Missing) | Err(GetTxError::Unreadable) => None,
+            Err(GetTxError::Failed) => return Err(GetTxError::Failed),
+        };
+        self.entries.push((*tx_hash, view.clone()));
+        Ok(view)
     }
 }
 
@@ -280,26 +322,17 @@ fn verify_residual_lineage(
     }
     let tx_hash: [u8; 32] = out_point.tx_hash().unpack();
     let index: u32 = out_point.index().unpack();
-    let fetched = match cache.get(&tx_hash) {
-        Ok(v) => v,
-        Err(GetTxError::Missing) | Err(GetTxError::Unreadable) => return Ok(false),
-        Err(GetTxError::Failed) => return Err(ProcessError::HostQueryFailed),
+    let view = match cache.get(&tx_hash) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(false),
+        Err(_) => return Err(ProcessError::HostQueryFailed),
     };
-    let Ok(tx) = Transaction::from_slice(&fetched.transaction) else {
-        return Ok(false);
-    };
-    let actual: [u8; 32] = tx.calc_tx_hash().unpack();
-    if actual != tx_hash {
+    if (index as usize) >= view.outputs.len() || (index as usize) >= view.outputs_data.len() {
         return Ok(false);
     }
-    let outputs = tx.raw().outputs();
-    let outputs_data = tx.raw().outputs_data();
-    if (index as usize) >= outputs.len() || (index as usize) >= outputs_data.len() {
-        return Ok(false);
-    }
-    let created = outputs.get(index as usize).expect("bounded");
-    let created_data = outputs_data.get(index as usize).expect("bounded");
-    if created.as_slice() != output.as_slice() || created_data.raw_data().as_ref() != data {
+    let created = view.outputs.get(index as usize).expect("bounded");
+    let created_data = view.outputs_data.get(index as usize).expect("bounded");
+    if created.as_slice() != output.as_slice() || created_data.as_slice() != data {
         return Ok(false);
     }
     let Ok(created_cid) = CidArgs::decode(&created.lock().args().raw_data()) else {
@@ -308,10 +341,10 @@ fn verify_residual_lineage(
     if created_cid.process_type_hash != cid.process_type_hash {
         return Ok(false);
     }
-    if !creating_tx_spends_process_state(&tx, &cid.process_type_hash, cache)? {
+    if !creating_tx_spends_process_state(&view, &cid.process_type_hash, cache)? {
         return Ok(false);
     }
-    let Some(parent) = find_parent_intention(&tx, output, data, cid, payload, cache)? else {
+    let Some(parent) = find_parent_intention(&view, output, data, cid, payload, cache)? else {
         return Ok(false);
     };
     if parent.payload.residual_seq == 0 {
@@ -346,31 +379,22 @@ fn child_asset_hash(output: &CellOutput) -> [u8; 32] {
 }
 
 fn creating_tx_spends_process_state(
-    tx: &Transaction,
+    tx: &TxView,
     process_type_hash: &[u8; 32],
     cache: &mut TxCache,
 ) -> core::result::Result<bool, ProcessError> {
-    for input in tx.raw().inputs().into_iter() {
-        let prev = input.previous_output();
+    for prev in &tx.inputs {
         let prev_hash: [u8; 32] = prev.tx_hash().unpack();
         let prev_index: u32 = prev.index().unpack();
-        let fetched = match cache.get(&prev_hash) {
-            Ok(v) => v,
-            Err(GetTxError::Missing) | Err(GetTxError::Unreadable) => continue,
-            Err(GetTxError::Failed) => return Err(ProcessError::HostQueryFailed),
+        let prev_view = match cache.get(&prev_hash) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(_) => return Err(ProcessError::HostQueryFailed),
         };
-        let Ok(prev_tx) = Transaction::from_slice(&fetched.transaction) else {
-            continue;
-        };
-        let actual: [u8; 32] = prev_tx.calc_tx_hash().unpack();
-        if actual != prev_hash {
+        if (prev_index as usize) >= prev_view.outputs.len() {
             continue;
         }
-        let outs = prev_tx.raw().outputs();
-        if (prev_index as usize) >= outs.len() {
-            continue;
-        }
-        let out = outs.get(prev_index as usize).expect("bounded");
+        let out = prev_view.outputs.get(prev_index as usize).expect("bounded");
         if let Some(t) = out.type_().to_opt() {
             let h: [u8; 32] = t.calc_script_hash().unpack();
             if &h == process_type_hash {
@@ -382,7 +406,7 @@ fn creating_tx_spends_process_state(
 }
 
 fn find_parent_intention(
-    tx: &Transaction,
+    tx: &TxView,
     child_output: &CellOutput,
     _child_data: &[u8],
     child_cid: &CidArgs,
@@ -390,33 +414,29 @@ fn find_parent_intention(
     cache: &mut TxCache,
 ) -> core::result::Result<Option<ParentHit>, ProcessError> {
     let child_asset = child_asset_hash(child_output);
-    for input in tx.raw().inputs().into_iter() {
-        let prev = input.previous_output();
+    for prev in &tx.inputs {
         let prev_hash: [u8; 32] = prev.tx_hash().unpack();
         let prev_index: u32 = prev.index().unpack();
-        let fetched = match cache.get(&prev_hash) {
-            Ok(v) => v,
-            Err(GetTxError::Missing) | Err(GetTxError::Unreadable) => continue,
-            Err(GetTxError::Failed) => return Err(ProcessError::HostQueryFailed),
+        let prev_view = match cache.get(&prev_hash) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(_) => return Err(ProcessError::HostQueryFailed),
         };
-        let Ok(prev_tx) = Transaction::from_slice(&fetched.transaction) else {
-            continue;
-        };
-        let actual: [u8; 32] = prev_tx.calc_tx_hash().unpack();
-        if actual != prev_hash {
+        if (prev_index as usize) >= prev_view.outputs.len()
+            || (prev_index as usize) >= prev_view.outputs_data.len()
+        {
             continue;
         }
-        let outs = prev_tx.raw().outputs();
-        let outs_data = prev_tx.raw().outputs_data();
-        if (prev_index as usize) >= outs.len() || (prev_index as usize) >= outs_data.len() {
-            continue;
-        }
-        let out = outs.get(prev_index as usize).expect("bounded");
-        let data = outs_data
+        let out = prev_view
+            .outputs
             .get(prev_index as usize)
             .expect("bounded")
-            .raw_data()
-            .to_vec();
+            .clone();
+        let data = prev_view
+            .outputs_data
+            .get(prev_index as usize)
+            .expect("bounded")
+            .clone();
         let Ok(parent_cid) = CidArgs::decode(&out.lock().args().raw_data()) else {
             continue;
         };
@@ -451,7 +471,7 @@ fn find_parent_intention(
         let expected_time = if parent_payload.order_time != 0 {
             parent_payload.order_time
         } else if parent_payload.residual_seq == 0 {
-            fetched.block_number
+            prev_view.block_number
         } else {
             continue;
         };
@@ -461,10 +481,10 @@ fn find_parent_intention(
         return Ok(Some(ParentHit {
             output: out,
             data,
-            out_point: prev,
+            out_point: prev.clone(),
             cid: parent_cid,
             payload: parent_payload,
-            confirm_height: fetched.block_number,
+            confirm_height: prev_view.block_number,
         }));
     }
     Ok(None)

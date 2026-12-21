@@ -639,7 +639,7 @@ fn assemble_with_unmatched_xudt_order_still_verifies_when_state_fits_one_fee_cel
 // Residual provenance (audit P1): SSRI only lets a residual inherit order_time
 // when its full lineage back to a first order is verified off-chain.
 
-use cid_process_executor::MockHost;
+use cid_process_executor::{ExecutorError, HostQuery, HostQueryError, MockHost};
 use ckb_cinnabar_calculator::re_exports::ckb_types::{
     core::ScriptHashType,
     packed::{CellOutputVec, OutPoint as PackedOutPoint, RawTransaction, Script},
@@ -1361,6 +1361,259 @@ fn oversized_creating_history_skips_residual_without_stalling_match() {
         assemble_with_host(&scenario, &feed, host).expect("honest ask and bid must still settle");
     assert!(!spent(&assembled, &forged));
     assert!(spent(&assembled, &scenario.ask));
+}
+
+#[derive(Clone)]
+struct UnavailableTxHost {
+    inner: MockHost,
+}
+
+impl HostQuery for UnavailableTxHost {
+    fn find_cell_by_out_point(&self, out_point: &[u8]) -> Option<Vec<u8>> {
+        self.inner.find_cell_by_out_point(out_point)
+    }
+    fn find_cell_data_by_out_point(&self, out_point: &[u8]) -> Option<Vec<u8>> {
+        self.inner.find_cell_data_by_out_point(out_point)
+    }
+    fn get_live_cell(&self, out_point: &[u8], with_data: bool) -> Result<Vec<u8>, HostQueryError> {
+        self.inner.get_live_cell(out_point, with_data)
+    }
+    fn get_header(&self, block_hash: &[u8]) -> Option<Vec<u8>> {
+        self.inner.get_header(block_hash)
+    }
+    fn get_header_by_number(&self, number: u64) -> Option<Vec<u8>> {
+        self.inner.get_header_by_number(number)
+    }
+    fn get_block_hash(&self, number: u64) -> Option<[u8; 32]> {
+        self.inner.get_block_hash(number)
+    }
+    fn get_cells(
+        &self,
+        search_key: &[u8],
+        order: u64,
+        limit: u64,
+        last_cursor: &[u8],
+    ) -> Result<Vec<u8>, HostQueryError> {
+        self.inner.get_cells(search_key, order, limit, last_cursor)
+    }
+    fn get_transaction(&self, _tx_hash: &[u8]) -> Result<Option<Vec<u8>>, HostQueryError> {
+        Err(HostQueryError::Unavailable)
+    }
+}
+
+fn handle_with_host_result(
+    scenario: &Scenario,
+    feed: &[IntentionCell],
+    host: impl HostQuery + Send + Clone + 'static,
+) -> Result<Vec<u8>, ExecutorError> {
+    let executor = ProcessExecutor::new(scenario.guest.clone());
+    let mut context = executor.new_context().expect("Process.new_context");
+    for chunk in feed.chunks(4) {
+        let encoded = encode_intention_list(chunk).expect("encode intention list");
+        context = executor.handle_argv_with_host(&context, &encoded, host.clone())?;
+    }
+    Ok(context)
+}
+
+fn large_creating_tx(output: &CellOutput, data: &[u8], salt: u8) -> Transaction {
+    let tx = pad_tx_witness(&cell_creating_tx(output, data, salt), 530_000);
+    assert!(tx.as_slice().len() > OLD_TX_QUERY_CAP);
+    assert!(tx.as_slice().len() + 24 <= MAX_TX_QUERY_BYTES);
+    tx
+}
+
+#[test]
+fn transient_get_transaction_failure_aborts_handle_and_assemble() {
+    // Missing / unreadable history skips only that residual. errno 5 is a
+    // transient host failure and must abort the whole round.
+    let (scenario, ask_creating, bid_creating, state_creating) = rebound_partial_scenario();
+    let host1 = host_with_txs(
+        &scenario,
+        &[],
+        &[
+            (&ask_creating, ROOT_HEIGHT),
+            (&bid_creating, ROOT_HEIGHT + 1),
+            (&state_creating, ROOT_HEIGHT),
+        ],
+    );
+    let assembled_r1 = assemble_with_host(
+        &scenario,
+        &[scenario.ask.wire(), scenario.bid.wire()],
+        host1,
+    )
+    .expect("partial fill must settle");
+    let settlement = Transaction::from_slice(assembled_r1.as_molecule_bytes()).expect("tx");
+    let residual = extract_residual(&scenario, &settlement);
+
+    let mut bid2 = scenario.bid.clone();
+    let bid2_creating = cell_creating_tx(&bid2.cell.output, &bid2.cell.data, 0x55);
+    bid2 = rebind_intention(&bid2, tx_hash32(&bid2_creating), COMPETING_HEIGHT);
+    let feed = vec![residual.wire(), bid2.wire()];
+    let working = host_with_txs(
+        &scenario,
+        &[&residual, &bid2],
+        &[
+            (&ask_creating, ROOT_HEIGHT),
+            (&state_creating, ROOT_HEIGHT),
+            (&settlement, SETTLEMENT_HEIGHT),
+            (&bid2_creating, COMPETING_HEIGHT),
+        ],
+    );
+    let unavailable = UnavailableTxHost {
+        inner: working.clone(),
+    };
+
+    let handle_err = handle_with_host_result(&scenario, &feed, unavailable.clone())
+        .expect_err("errno 5 must abort handle");
+    assert!(
+        matches!(handle_err, ExecutorError::Incompatible(36)),
+        "handle must surface HostQueryFailed, got {handle_err:?}"
+    );
+
+    let selected = handle_with_host_result(&scenario, &feed, working)
+        .expect("working host must select the verified residual");
+    let executor = ProcessExecutor::new(scenario.guest.clone());
+    let assemble_err = executor
+        .assemble(&selected, unavailable)
+        .expect_err("errno 5 must abort assemble");
+    assert!(
+        matches!(assemble_err, ExecutorError::Incompatible(36)),
+        "assemble must surface HostQueryFailed, got {assemble_err:?}"
+    );
+}
+
+#[test]
+fn two_forged_residuals_pointing_to_distinct_large_txs_do_not_oom() {
+    let scenario = Scenario::build();
+    let large_a = large_creating_tx(&scenario.ask.cell.output, &scenario.ask.cell.data, 0xA1);
+    let large_b = large_creating_tx(&scenario.bid.cell.output, &scenario.bid.cell.data, 0xB1);
+    let forged_a = ask_variant(
+        &scenario.ask,
+        tx_hash32(&large_a),
+        0xA4,
+        1,
+        ROOT_HEIGHT,
+        3_000,
+    );
+    let forged_b = ask_variant(
+        &scenario.ask,
+        tx_hash32(&large_b),
+        0xA5,
+        1,
+        ROOT_HEIGHT,
+        3_001,
+    );
+    let feed = vec![
+        forged_a.wire(),
+        forged_b.wire(),
+        scenario.ask.wire(),
+        scenario.bid.wire(),
+    ];
+    let host = host_with_txs(
+        &scenario,
+        &[&forged_a, &forged_b],
+        &[(&large_a, 3_000), (&large_b, 3_001)],
+    );
+    let selected = handle_selected(&scenario, &feed, host.clone());
+    assert!(!selected_contains(&selected, &forged_a));
+    assert!(!selected_contains(&selected, &forged_b));
+    assert!(selected_contains(&selected, &scenario.ask));
+    assert!(selected_contains(&selected, &scenario.bid));
+    let assembled =
+        assemble_with_host(&scenario, &feed, host).expect("honest ask and bid must still settle");
+    assert!(!spent(&assembled, &forged_a));
+    assert!(!spent(&assembled, &forged_b));
+    assert!(spent(&assembled, &scenario.ask));
+}
+
+#[test]
+fn two_live_residuals_with_large_parent_creating_txs_settle() {
+    let mut scenario = Scenario::build().with_amounts(2 * CKB as u128, BID_AMOUNT);
+    let ask_creating = large_creating_tx(&scenario.ask.cell.output, &scenario.ask.cell.data, 0x11);
+    let bid_creating = cell_creating_tx(&scenario.bid.cell.output, &scenario.bid.cell.data, 0x22);
+    let state_creating =
+        large_creating_tx(&scenario.state_cell.output, &scenario.state_cell.data, 0x33);
+    scenario.ask = rebind_intention(&scenario.ask, tx_hash32(&ask_creating), ROOT_HEIGHT);
+    scenario.bid = rebind_intention(&scenario.bid, tx_hash32(&bid_creating), ROOT_HEIGHT + 1);
+    scenario.state_out_point = PackedOutPoint::new_builder()
+        .tx_hash(tx_hash32(&state_creating).pack())
+        .index(0u32)
+        .build();
+
+    let host1 = host_with_txs(
+        &scenario,
+        &[],
+        &[
+            (&ask_creating, ROOT_HEIGHT),
+            (&bid_creating, ROOT_HEIGHT + 1),
+            (&state_creating, ROOT_HEIGHT),
+        ],
+    );
+    let assembled_r1 = assemble_with_host(
+        &scenario,
+        &[scenario.ask.wire(), scenario.bid.wire()],
+        host1,
+    )
+    .expect("round 1 partial fill");
+    let settlement1 = pad_tx_witness(
+        &Transaction::from_slice(assembled_r1.as_molecule_bytes()).expect("tx"),
+        530_000,
+    );
+    assert!(settlement1.as_slice().len() > OLD_TX_QUERY_CAP);
+    let residual1 = extract_residual(&scenario, &settlement1);
+
+    let mut ask2 = ask_variant(&scenario.ask, [0u8; 32], 0xA2, 0, 0, ROOT_HEIGHT + 2);
+    let ask2_creating = large_creating_tx(&ask2.cell.output, &ask2.cell.data, 0x44);
+    ask2 = rebind_intention(&ask2, tx_hash32(&ask2_creating), ROOT_HEIGHT + 2);
+    let mut bid2 = scenario.bid.clone();
+    let bid2_creating = cell_creating_tx(&bid2.cell.output, &bid2.cell.data, 0x55);
+    bid2 = rebind_intention(&bid2, tx_hash32(&bid2_creating), ROOT_HEIGHT + 3);
+    let host2 = host_with_txs(
+        &scenario,
+        &[&ask2, &bid2],
+        &[
+            (&ask2_creating, ROOT_HEIGHT + 2),
+            (&bid2_creating, ROOT_HEIGHT + 3),
+            (&state_creating, ROOT_HEIGHT),
+        ],
+    );
+    let assembled_r2 =
+        assemble_with_host(&scenario, &[ask2.wire(), bid2.wire()], host2).expect("second partial");
+    let settlement2 = pad_tx_witness(
+        &Transaction::from_slice(assembled_r2.as_molecule_bytes()).expect("tx"),
+        530_000,
+    );
+    assert!(settlement2.as_slice().len() > OLD_TX_QUERY_CAP);
+    let residual2 = extract_residual(&scenario, &settlement2);
+
+    let mut bid3 = scenario.bid.clone();
+    bid3.cell = ckb_cinnabar_calculator::skeleton::CellOutputEx::new(
+        bid3.cell.output.clone(),
+        encode_xudt_amount(BID_AMOUNT * 2),
+    );
+    let bid3_creating = cell_creating_tx(&bid3.cell.output, &bid3.cell.data, 0x66);
+    bid3 = rebind_intention(&bid3, tx_hash32(&bid3_creating), COMPETING_HEIGHT);
+
+    let feed = vec![residual1.wire(), residual2.wire(), bid3.wire()];
+    let host3 = host_with_txs(
+        &scenario,
+        &[&residual1, &residual2, &bid3],
+        &[
+            (&ask_creating, ROOT_HEIGHT),
+            (&ask2_creating, ROOT_HEIGHT + 2),
+            (&state_creating, ROOT_HEIGHT),
+            (&settlement1, SETTLEMENT_HEIGHT),
+            (&settlement2, SETTLEMENT_HEIGHT + 1),
+            (&bid3_creating, COMPETING_HEIGHT),
+        ],
+    );
+    let selected = handle_selected(&scenario, &feed, host3.clone());
+    assert!(selected_contains(&selected, &residual1));
+    assert!(selected_contains(&selected, &residual2));
+    let assembled =
+        assemble_with_host(&scenario, &feed, host3).expect("both large-history residuals settle");
+    assert!(spent(&assembled, &residual1));
+    assert!(spent(&assembled, &residual2));
 }
 
 #[test]

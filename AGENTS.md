@@ -12,7 +12,7 @@ This tree was scaffolded by `cid process new` from the generic example Process i
 | Path | Role |
 |------|------|
 | `contracts/simple_orderbook/` | On-chain Process **lock** binary + SSRI handlers |
-| `contracts/simple_orderbook/src/main.rs` | `cinnabar_main!` entry: Verify root + SSRI method table |
+| `contracts/simple_orderbook/src/main.rs` | Custom entry: 2560 KiB guest heap, Verify root + SSRI method table |
 | `contracts/simple_orderbook/src/ssri.rs` | `Process.new_context`, `Process.batch`, `Process.handle`, `Process.assemble`, `Process.init_state` |
 | `contracts/simple_orderbook/src/verify.rs` | On-chain lock verification (Create / Transfer / Burn) |
 | `contracts/simple_orderbook/src/classify.rs` | Packed-cell wrappers over policy classification |
