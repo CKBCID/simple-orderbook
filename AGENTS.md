@@ -108,7 +108,9 @@ the sequencer can pass stdout through unchanged.
   decoded from the hash-checked payload and dropped before the next fetch.
   The round cache holds at most 48 creating transactions and 64 KiB of
   metadata plus copies. Extra histories are still hash-checked and scanned,
-  but not stored, so high input or output fan-out cannot fill the heap.
+  but an uncached load returns only lengths, and the lineage walk drops those
+  facts before the next generation, so high fan-out or a deep residual chain
+  cannot fill the heap.
   Witnesses, large outputs, large spent parent cells, and large `outputs_data`
   are never retained. A long input list is re-read in 32-out-point batches.
   Unverified residuals, and residuals whose creating history is missing or

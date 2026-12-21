@@ -2107,6 +2107,113 @@ fn residual_with_high_fanout_creating_history_settles() {
 }
 
 #[test]
+fn multi_gen_residual_fills_lineage_cache_and_settles() {
+    // Each creating transaction retains enough small cell copies to fill the
+    // 64 KiB round cache within a few generations. The walk then continues
+    // through later uncached histories and must still settle.
+    const GENERATIONS: u64 = 24;
+    const PAD_OUTPUTS: usize = 20;
+    const PAD_DATA: usize = 1500;
+
+    let mut scenario = Scenario::build().with_amounts(2 * CKB as u128, BID_AMOUNT);
+    let parent_creating =
+        cell_creating_tx(&scenario.ask.cell.output, &scenario.ask.cell.data, 0x11);
+    let state_creating =
+        cell_creating_tx(&scenario.state_cell.output, &scenario.state_cell.data, 0x33);
+    let mut parent = rebind_intention(&scenario.ask, tx_hash32(&parent_creating), ROOT_HEIGHT);
+    let mut state_op = PackedOutPoint::new_builder()
+        .tx_hash(tx_hash32(&state_creating).pack())
+        .index(0u32)
+        .build();
+
+    let mut creating_txs = vec![parent_creating.clone(), state_creating.clone()];
+    let mut creating_heights = vec![ROOT_HEIGHT, ROOT_HEIGHT];
+    let mut residual = parent.clone();
+
+    for generation in 1..=GENERATIONS {
+        residual = residual_from_parent(
+            &parent,
+            generation,
+            ROOT_HEIGHT,
+            SETTLEMENT_HEIGHT + generation,
+        );
+        let mut outputs = vec![
+            scenario.state_cell.output.clone(),
+            residual.cell.output.clone(),
+        ];
+        let mut outputs_data = vec![
+            scenario.state_cell.data.clone().pack(),
+            residual.cell.data.clone().pack(),
+        ];
+        // Early generations retain enough copies to fill the 64 KiB cache.
+        // Later creating transactions stay small so uncached re-fetches remain
+        // within the offline executor cycle budget.
+        if generation <= 4 {
+            for _ in 0..PAD_OUTPUTS {
+                outputs.push(residual.cell.output.clone());
+                outputs_data.push(vec![generation as u8; PAD_DATA].pack());
+            }
+        }
+        let settlement = Transaction::new_builder()
+            .raw(
+                RawTransaction::new_builder()
+                    .inputs(
+                        ckb_cinnabar_calculator::re_exports::ckb_types::packed::CellInputVec::new_builder()
+                            .set(vec![
+                                ckb_cinnabar_calculator::re_exports::ckb_types::packed::CellInput::new_builder()
+                                    .previous_output(state_op.clone())
+                                    .build(),
+                                ckb_cinnabar_calculator::re_exports::ckb_types::packed::CellInput::new_builder()
+                                    .previous_output(parent.out_point.clone())
+                                    .build(),
+                            ])
+                            .build(),
+                    )
+                    .outputs(CellOutputVec::new_builder().set(outputs).build())
+                    .outputs_data(outputs_data)
+                    .build(),
+            )
+            .witnesses(vec![[generation as u8].pack()])
+            .build();
+        let height = SETTLEMENT_HEIGHT + generation;
+        residual.out_point = PackedOutPoint::new_builder()
+            .tx_hash(tx_hash32(&settlement).pack())
+            .index(1u32)
+            .build();
+        residual.confirmation_block_number = height;
+        state_op = PackedOutPoint::new_builder()
+            .tx_hash(tx_hash32(&settlement).pack())
+            .index(0u32)
+            .build();
+        creating_txs.push(settlement);
+        creating_heights.push(height);
+        parent = residual.clone();
+    }
+
+    scenario.state_out_point = state_op;
+    let mut bid = scenario.bid.clone();
+    let bid_creating = cell_creating_tx(&bid.cell.output, &bid.cell.data, 0x55);
+    bid = rebind_intention(&bid, tx_hash32(&bid_creating), COMPETING_HEIGHT);
+
+    let feed = vec![residual.wire(), bid.wire()];
+    let tx_refs: Vec<(&Transaction, u64)> = creating_txs
+        .iter()
+        .zip(creating_heights.iter())
+        .map(|(tx, height)| (tx, *height))
+        .chain(core::iter::once((&bid_creating, COMPETING_HEIGHT)))
+        .collect();
+    let host = host_with_txs(&scenario, &[&residual, &bid], &tx_refs);
+    let selected = handle_selected(&scenario, &feed, host.clone());
+    assert!(
+        selected_contains(&selected, &residual),
+        "handle must select a multi-generation residual after the lineage cache fills"
+    );
+    let assembled = assemble_with_host(&scenario, &feed, host)
+        .expect("multi-generation residual must settle after the cache fills");
+    assert!(spent(&assembled, &residual));
+}
+
+#[test]
 fn undecodable_creating_history_skips_residual_without_stalling_match() {
     let scenario = Scenario::build();
     let forged = ask_variant(&scenario.ask, [0x07; 32], 0xA5, 1, 1, 3_000);

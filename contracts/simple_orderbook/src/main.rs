@@ -56,7 +56,9 @@ struct Context;
 // the raw payload before the next fetch. A spent parent cell is never cloned
 // into the lineage hit unless that same 2 KiB bound holds. Cache entries are
 // capped at 48 and retained metadata plus copies at 64 KiB; further histories
-// are still hash-checked and scanned, but not stored. Witnesses, large
+// are still hash-checked and scanned, but an uncached load returns only
+// lengths. Lineage walks parents iteratively and drops those facts before the
+// next generation. Witnesses, large
 // outputs, large spent parent cells, and large `outputs_data` are never
 // retained. Oversized input lists are re-read in 32-out-point batches after
 // that drop. Peak usage is one raw 1 MiB payload plus the 64 KiB cache.
