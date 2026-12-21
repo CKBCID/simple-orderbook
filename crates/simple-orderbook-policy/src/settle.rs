@@ -178,42 +178,107 @@ fn decide_fee_policy(state: &OrderbookState, orders: &[OpenOrder], mut free: u64
 /// When only a strict subset of `input.orders` is spent, re-plans on that
 /// spent subset until reaching a fixed point so `FeePolicy` and matching
 /// cannot diverge from on-chain Verify (which only sees spent inputs).
+///
+/// If the spent-subset replan fails because dropping unfilled orders changes
+/// the fee policy (and the original fills no longer clear), the lowest-priority
+/// spent order is excluded and planning restarts from the original window so
+/// alternative fillable orders keep price-time priority.
 pub fn plan_settlement(input: &SettleInput) -> Option<SettlementPlan> {
-    let plan = plan_settlement_once(input)?;
-    if plan.spend_indices.len() == input.orders.len() {
-        return Some(plan);
-    }
-    let mut sub_indices = plan.spend_indices;
-    loop {
-        if sub_indices.len() < 2 {
-            return None;
-        }
-        let sub_orders: Vec<OpenOrder> = sub_indices
+    let mut blocked: Vec<usize> = Vec::new();
+    for _ in 0..=SETTLE_MAX_ORDERS {
+        let filtered: Vec<OpenOrder> = input
+            .orders
             .iter()
             .enumerate()
-            .map(|(new_idx, &orig_idx)| {
-                let mut o = input.orders[orig_idx].clone();
-                o.index = new_idx;
-                o.feed_seq = new_idx as u32;
-                o
+            .filter(|(i, _)| !blocked.contains(i))
+            .enumerate()
+            .map(|(new_idx, (orig_idx, o))| {
+                let mut copy = o.clone();
+                copy.index = new_idx;
+                copy.feed_seq = new_idx as u32;
+                // Stash original index in a side map via remap later.
+                let _ = orig_idx;
+                copy
             })
             .collect();
-        let sub_plan = plan_settlement_once(&SettleInput {
+        let index_map: Vec<usize> = input
+            .orders
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !blocked.contains(i))
+            .map(|(i, _)| i)
+            .collect();
+        if filtered.len() < 2 {
+            return None;
+        }
+        let filtered_input = SettleInput {
             state: input.state.clone(),
-            orders: sub_orders,
+            orders: filtered,
             process_capacity: input.process_capacity,
             process_occupied: input.process_occupied,
             miner_fee: input.miner_fee,
-        })?;
-        if sub_plan.spend_indices.len() == sub_indices.len() {
-            return Some(remap_plan(sub_plan, &sub_indices));
+        };
+        let Some(plan) = plan_settlement_once(&filtered_input) else {
+            return None;
+        };
+        if plan.spend_indices.len() == filtered_input.orders.len() {
+            return Some(remap_plan(plan, &index_map));
         }
-        sub_indices = sub_plan
-            .spend_indices
-            .into_iter()
-            .map(|i| sub_indices[i])
-            .collect();
+        let mut sub_indices = plan.spend_indices;
+        loop {
+            if sub_indices.len() < 2 {
+                return None;
+            }
+            let sub_orders: Vec<OpenOrder> = sub_indices
+                .iter()
+                .enumerate()
+                .map(|(new_idx, &idx)| {
+                    let mut o = filtered_input.orders[idx].clone();
+                    o.index = new_idx;
+                    o.feed_seq = new_idx as u32;
+                    o
+                })
+                .collect();
+            match plan_settlement_once(&SettleInput {
+                state: input.state.clone(),
+                orders: sub_orders,
+                process_capacity: input.process_capacity,
+                process_occupied: input.process_occupied,
+                miner_fee: input.miner_fee,
+            }) {
+                Some(sub_plan) if sub_plan.spend_indices.len() == sub_indices.len() => {
+                    let remapped_sub: Vec<usize> =
+                        sub_indices.iter().map(|&i| index_map[i]).collect();
+                    return Some(remap_plan(sub_plan, &remapped_sub));
+                }
+                Some(sub_plan) => {
+                    sub_indices = sub_plan
+                        .spend_indices
+                        .into_iter()
+                        .map(|i| sub_indices[i])
+                        .collect();
+                }
+                None => {
+                    // Fee-policy collapse: exclude the lowest-priority spent
+                    // order (last in feed_seq among the spent subset) and
+                    // restart from the original window.
+                    // Highest priority among the spent subset (earliest time,
+                    // then earliest feed): the fill that won under the
+                    // inflated fee budget but cannot clear once unfilled
+                    // fee-budget occupants are gone.
+                    let victim_filtered = *sub_indices.iter().min_by_key(|&&i| {
+                        (
+                            filtered_input.orders[i].effective_time(),
+                            filtered_input.orders[i].feed_seq,
+                        )
+                    })?;
+                    blocked.push(index_map[victim_filtered]);
+                    break;
+                }
+            }
+        }
     }
+    None
 }
 
 fn remap_plan(mut plan: SettlementPlan, index_map: &[usize]) -> SettlementPlan {
@@ -935,6 +1000,79 @@ mod tests {
             })
             .expect("ask payment");
         assert_eq!(quote_payment, XUDT_UNIT);
+        assert_capacity_conserved(&input, &plan);
+    }
+
+    #[test]
+    fn fee_policy_collapse_replans_alternate_fillable_orders() {
+        // Codex P2: unfilled xUDT_1 occupies the sole fee-cell budget, so the
+        // first plan matches xUDT_2 with no fee (zero-slippage ask wins). The
+        // spent-subset replan then applies the fee and that ask fails; the
+        // later same-price ask with looser slippage must still fill.
+        let xudt_1 = [0xD1; 32];
+        let xudt_2 = XUDT;
+        let state = OrderbookState {
+            timeout_blocks: 25,
+            xudt_fee_lock: cid_protocol::Script {
+                code_hash: [0x55; 32],
+                hash_type: 1,
+                args: alloc::vec![0x77; 20],
+            },
+            pairs: alloc::vec![
+                crate::TradingPair {
+                    base: CKB_TYPE_HASH,
+                    quote: xudt_1,
+                },
+                crate::TradingPair {
+                    base: CKB_TYPE_HASH,
+                    quote: xudt_2,
+                },
+            ],
+            fee_rate_permille: 3,
+        };
+        let fee_occ = occupied_capacity_shannons(20, Some(32), XUDT_DATA_LEN);
+        let process_occupied = 200 * CKB as u64;
+        let process_capacity =
+            process_occupied + crate::MINER_FEE_RESERVE + fee_occ + 10 * CKB as u64;
+
+        let mut unmatched = order(false, PRICE_SCALE, XUDT_UNIT, 5, 0);
+        unmatched.current_asset = xudt_1;
+        unmatched.type_script = Some(packed_xudt_type());
+
+        let mut strict_ask =
+            order_with_user_args(true, PRICE_SCALE, CKB, 100, 1, alloc::vec![0x11]);
+        strict_ask.payload.slippage_bps = 0;
+
+        let mut loose_ask = order_with_user_args(true, PRICE_SCALE, CKB, 200, 2, alloc::vec![0x12]);
+        loose_ask.payload.slippage_bps = 10_000;
+
+        let bid = order_with_user_args(false, PRICE_SCALE, XUDT_UNIT, 150, 3, alloc::vec![0x13]);
+
+        let input = SettleInput {
+            state,
+            orders: alloc::vec![unmatched, strict_ask, loose_ask, bid],
+            process_capacity,
+            process_occupied,
+            miner_fee: 1000,
+        };
+        let once = plan_settlement_once(&input);
+        let plan = plan_settlement(&input);
+        assert!(
+            plan.is_some(),
+            "alternate ask must fill; once={:?}",
+            once.as_ref().map(|p| p.spend_indices.clone())
+        );
+        let plan = plan.unwrap();
+        assert!(
+            plan.spend_indices.contains(&2) && plan.spend_indices.contains(&3),
+            "expected later ask + bid, got {:?}",
+            plan.spend_indices
+        );
+        assert!(
+            !plan.spend_indices.contains(&1),
+            "zero-slippage ask must not be spent after fee collapse: {:?}",
+            plan.spend_indices
+        );
         assert_capacity_conserved(&input, &plan);
     }
 

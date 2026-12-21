@@ -94,6 +94,14 @@ the sequencer can pass stdout through unchanged.
   `0x00`. The legacy stdin `HandleRequest` is still accepted when the argv
   slots are absent.
 - **stdout:** updated context as raw bytes
+- **Host:** must run with a real host (`handle_with_host` /
+  `handle_argv_with_host`). Residuals (`residual_seq > 0`) are provenance-
+  checked via `get_transaction` (syscall 2377): the creating transaction must
+  spend this Process's state cell, the output at `out_point.index` must equal
+  the live cell, and lineage is walked back to a first order whose confirmation
+  height matches the residual's `order_time`. Unverified residuals are skipped
+  (stay live). Transient host/RPC failure aborts the whole round (errno 5 /
+  `Unavailable`) so the backend can retry — it is **not** treated as missing.
 - **Semantics:** Process classifies / selects Intentions and updates context.
   The sequencer is only an engine — it feeds cells and forwards context; it
   does **not** run business classification. Selected order is the actual feed
@@ -116,7 +124,9 @@ the sequencer can pass stdout through unchanged.
 - May spend all, some, or none of the Intentions that were fed this round.
 - Locates the live Process state cell via host indexer search (TYPE_ID prefix
   matched to Intention `process_type_hash`). Intention inputs are loaded live;
-  a failed lookup aborts the round.
+  a failed lookup aborts the round. Context output/data that disagree with the
+  live cell are skipped. Residuals are provenance-checked the same way as in
+  `handle` (live out point / output / data, lineage via `get_transaction`).
 - The scaffold leaves `cell_deps` and `header_deps` empty and charges the
   Process cell for the serialized transaction it returns. The host may merge
   `cell_deps` for CID, Process, and any xUDT before submission, and **must**

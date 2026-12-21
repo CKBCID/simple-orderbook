@@ -1,7 +1,8 @@
 //! Process SDK wrappers over ckb-ssri-std host queries (mockable in the offline VM).
 //!
 //! Backend authors: implement the same syscall numbers / encodings documented in
-//! `docs/ssri-backend-interface.md` (ckb-ssri-std catalog).
+//! the dispatcher `docs/ssri-backend-interface.md` (ckb-ssri-std catalog + CID
+//! `get_transaction` extension).
 
 #![allow(dead_code)] // SDK surface for Process authors / future assemble paths
 
@@ -15,6 +16,7 @@ use ckb_ssri_std::high_level::{
 };
 use ckb_ssri_std::indexer::{Order, SearchKey};
 use ckb_std::ckb_types::packed::{Byte32, CellOutput, Header, OutPoint};
+use serde::{Deserialize, Serialize};
 
 /// Cell loaded from the SSRI host by out point.
 #[derive(Clone, Debug)]
@@ -55,11 +57,40 @@ pub fn block_hash(block_number: u64) -> Result<Byte32, ProcessError> {
     get_block_hash(block_number).map_err(|_| ProcessError::HostQueryFailed)
 }
 
-/// CID host extension: packed molecule `Transaction` by tx hash (syscall 2377,
-/// same register layout and `syscall_load` convention as `get_header`).
-/// Served by the offline SSRI executor and the CID backend host; hosts without
-/// it answer with an error, which callers treat as "unknown".
+/// CID host extension: serde_molecule `TransactionQueryResult` by tx hash
+/// (syscall 2377, same register layout and `syscall_load` convention as
+/// `get_header`). Served by the offline SSRI executor and the CID backend
+/// host.
 pub const SYS_GET_TRANSACTION: u64 = 2377;
+
+/// Must match `cid_process_executor::TransactionQueryResult`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TransactionQueryResult {
+    pub block_number: u64,
+    pub transaction: Vec<u8>,
+}
+
+/// Upper bound on a host-returned transaction before the guest allocates.
+pub const MAX_TRANSACTION_BYTES: usize = 512 * 1024;
+
+/// Syscall errno for transient host/RPC failure (`HostQueryError::Unavailable`).
+pub const ERRNO_HOST_FAILURE: u64 = 5;
+/// Syscall errno for item missing.
+pub const ERRNO_ITEM_MISSING: u64 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GetTxError {
+    /// Unknown / not committed.
+    Missing,
+    /// Transient host failure or undecodable / oversized payload.
+    Failed,
+}
+
+enum LoadResult {
+    Ok(usize),
+    LengthNotEnough(usize),
+    Err(u64),
+}
 
 #[cfg(target_arch = "riscv64")]
 unsafe fn ecall_load(buf: &mut [u8], hash: &[u8; 32], len: &mut usize) -> u64 {
@@ -83,37 +114,54 @@ unsafe fn ecall_load(_buf: &mut [u8], _hash: &[u8; 32], _len: &mut usize) -> u64
     u64::MAX
 }
 
-fn syscall_get_transaction(buf: &mut [u8], hash: &[u8; 32]) -> Result<usize, u64> {
+fn syscall_get_transaction(buf: &mut [u8], hash: &[u8; 32]) -> LoadResult {
     let mut actual = buf.len();
     let errno = unsafe { ecall_load(buf, hash, &mut actual) };
     match errno {
-        0 if actual > buf.len() => Err(u64::MAX - 1), // LengthNotEnough marker
-        0 => Ok(actual),
-        other => Err(other),
+        0 if actual > buf.len() => LoadResult::LengthNotEnough(actual),
+        0 => LoadResult::Ok(actual),
+        other => LoadResult::Err(other),
     }
 }
 
-/// Creating transaction of a cell, as packed molecule `Transaction` bytes.
-/// `None` when the host does not know it or the query fails.
-pub fn get_transaction(tx_hash: &[u8; 32]) -> Option<Vec<u8>> {
+fn decode_tx_result(bytes: &[u8]) -> Result<TransactionQueryResult, GetTxError> {
+    serde_molecule::from_slice(bytes, false).map_err(|_| GetTxError::Failed)
+}
+
+/// Creating transaction of a cell, as a [`TransactionQueryResult`].
+///
+/// - [`GetTxError::Missing`] when the host does not know it (`ItemMissing`)
+/// - [`GetTxError::Failed`] on transient RPC failure, bad encoding, or when the
+///   returned payload exceeds [`MAX_TRANSACTION_BYTES`]
+pub fn get_transaction(tx_hash: &[u8; 32]) -> Result<TransactionQueryResult, GetTxError> {
     let mut buf = [0u8; 4096];
     match syscall_get_transaction(&mut buf, tx_hash) {
-        Ok(len) => Some(buf[..len].to_vec()),
-        Err(e) if e == u64::MAX - 1 => {
-            // Learn the real size from the first call.
-            let mut probe_len = buf.len();
-            let errno = unsafe { ecall_load(&mut buf, tx_hash, &mut probe_len) };
-            if errno != 0 || probe_len <= buf.len() {
-                return None;
+        LoadResult::Ok(len) => decode_tx_result(&buf[..len]),
+        LoadResult::LengthNotEnough(needed) => {
+            if needed == 0 || needed > MAX_TRANSACTION_BYTES {
+                return Err(GetTxError::Failed);
             }
-            let mut data = alloc::vec![0u8; probe_len];
-            let len = syscall_get_transaction(&mut data, tx_hash).ok()?;
-            if len != probe_len {
-                return None;
+            let mut data = alloc::vec![0u8; needed];
+            match syscall_get_transaction(&mut data, tx_hash) {
+                LoadResult::Ok(len) => {
+                    if len != needed {
+                        return Err(GetTxError::Failed);
+                    }
+                    data.truncate(len);
+                    decode_tx_result(&data)
+                }
+                LoadResult::LengthNotEnough(_) => Err(GetTxError::Failed),
+                LoadResult::Err(e) => Err(map_errno(e)),
             }
-            data.truncate(len);
-            Some(data)
         }
-        Err(_) => None,
+        LoadResult::Err(e) => Err(map_errno(e)),
+    }
+}
+
+fn map_errno(errno: u64) -> GetTxError {
+    if errno == ERRNO_ITEM_MISSING {
+        GetTxError::Missing
+    } else {
+        GetTxError::Failed
     }
 }

@@ -7,7 +7,7 @@
 extern crate alloc;
 
 use crate::classify::{classify_live_intention_excluding, classify_packed_intention};
-use crate::host::{self, HostCell};
+use crate::host::{self, GetTxError, HostCell, TransactionQueryResult};
 use crate::ProcessError;
 use alloc::vec::Vec;
 use cid_intention_filter::{
@@ -128,9 +128,13 @@ pub fn batch_handler(
 /// SSRI handler for `Process.handle`.
 ///
 /// Grill 9.18 / 9.19: argv[1] = context, argv[2] = Intention array (each item
-/// carries out point, output, data and confirmation height). The legacy stdin
-/// `HandleRequest` is still accepted when the argv slots are absent.
+/// carries out point, output, data and confirmation height). Argv-only: missing
+/// slots return `ReadFailed` (no stdin fallback).
 /// Stdout: updated opaque context bytes.
+///
+/// Residuals are provenance-checked via host `get_transaction` (lineage back
+/// to a first order). Unverified residuals are skipped; transient host errors
+/// abort the round. Requires a real host (`handle_with_host`).
 ///
 /// Selected order = actual feed order for this round. Invalid / non-orderbook
 /// Intentions are not selected and stay live (grill 2.6 / 2.11 / 2.17). Two
@@ -142,6 +146,7 @@ pub fn handle_handler(
 ) -> core::result::Result<Vec<u8>, ProcessError> {
     let (context_bytes, intentions) = read_handle_args(args)?;
     let mut ctx = decode_context(&context_bytes)?;
+    let mut cache = TxCache::default();
     for cell in &intentions {
         if (ctx.selected.len() as u32) >= MAX_INTENTIONS {
             break;
@@ -149,7 +154,7 @@ pub fn handle_handler(
         if !is_selectable(cell) {
             continue; // stays live
         }
-        if !residual_provenance_ok(cell) {
+        if !residual_provenance_cell(cell, &mut cache)? {
             continue; // unverified residual: stays live, never matched
         }
         ctx.selected.push(cell.clone());
@@ -182,77 +187,281 @@ fn is_selectable(cell: &IntentionCell) -> bool {
     current != simple_orderbook_policy::type_hash_of_target(&payload.target)
 }
 
+/// Bound on residual lineage depth (and `residual_seq`).
+const MAX_RESIDUAL_SEQ: u64 = 64;
+
+/// Per-round cache of `get_transaction` results keyed by tx hash.
+#[derive(Default)]
+struct TxCache {
+    entries: Vec<([u8; 32], TransactionQueryResult)>,
+}
+
+impl TxCache {
+    fn get(
+        &mut self,
+        tx_hash: &[u8; 32],
+    ) -> core::result::Result<TransactionQueryResult, GetTxError> {
+        if let Some((_, hit)) = self.entries.iter().find(|(h, _)| h == tx_hash) {
+            return Ok(hit.clone());
+        }
+        let fetched = host::get_transaction(tx_hash)?;
+        self.entries.push((*tx_hash, fetched.clone()));
+        Ok(fetched)
+    }
+}
+
 /// Residual provenance (audit P1 on simple-orderbook#2), checked off-chain.
 ///
-/// A residual (`residual_seq > 0`) may inherit its `order_time` priority only
-/// if the transaction that created it also output this Process's TYPE_ID
-/// state cell. By TYPE_ID consensus such a transaction must have spent that
-/// state cell, which runs the Process lock `Verify`, so only a real Process
-/// settlement can produce it. A user-created Intention that merely claims
-/// `residual_seq = 1` was created by a plain user transaction without the
-/// state cell and is rejected here.
-///
-/// The creating transaction is fetched with the host `get_transaction` query
-/// (syscall 2377) keyed by the Intention's `out_point.tx_hash`, and its hash is
-/// recomputed to make sure the host returned that very transaction. First
-/// orders (`residual_seq == 0`) are not queried. Anything unverifiable
-/// (unknown transaction, undecodable bytes, hash mismatch) fails closed.
+/// A residual (`residual_seq > 0`) may inherit its `order_time` only when its
+/// full lineage back to a first order (`residual_seq == 0 && order_time == 0`)
+/// is verified:
+/// - each creating transaction spends this Process's TYPE_ID state cell
+/// - the specific output at `out_point.index` equals the live cell
+/// - a parent Intention spent by that transaction matches user_lock, asset,
+///   price/slippage/target, `residual_seq + 1`, and inherited `order_time`
+/// - the root first order's confirmation height equals the residual's
+///   `order_time`
 ///
 /// Trust boundary: this is an off-chain filter. On-chain `Verify` still
 /// accepts a settlement that a party submits directly, bypassing the
-/// Sequencer.
-fn residual_provenance_ok(cell: &IntentionCell) -> bool {
+/// Sequencer. Transient host failures abort the SSRI round
+/// ([`ProcessError::HostQueryFailed`]).
+fn residual_provenance_cell(
+    cell: &IntentionCell,
+    cache: &mut TxCache,
+) -> core::result::Result<bool, ProcessError> {
     let Ok(output) = CellOutput::from_slice(&cell.output) else {
-        return false;
+        return Ok(false);
     };
-    let Ok(cid) = CidArgs::decode(&output.lock().args().raw_data()) else {
-        return false;
-    };
-    let Ok(payload) = simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data) else {
-        return false;
-    };
-    if payload.residual_seq == 0 {
-        return true;
-    }
-    // A residual always carries the inherited (non-zero) order time.
-    if payload.order_time == 0 {
-        return false;
-    }
     let Ok(op) = OutPoint::from_slice(&cell.out_point) else {
-        return false;
+        return Ok(false);
     };
-    let tx_hash: [u8; 32] = op.tx_hash().unpack();
-    let Some(tx_bytes) = host::get_transaction(&tx_hash) else {
-        return false;
-    };
-    creating_tx_outputs_process_state(&tx_bytes, &tx_hash, &cid.process_type_hash)
+    residual_provenance(&output, &cell.data, &op, cache)
 }
 
-/// `true` when `tx_bytes` is the molecule `Transaction` whose hash is
-/// `tx_hash` and one of its outputs has a type script hashing to
-/// `process_type_hash`.
-fn creating_tx_outputs_process_state(
-    tx_bytes: &[u8],
-    tx_hash: &[u8; 32],
-    process_type_hash: &[u8; 32],
-) -> bool {
-    let Ok(tx) = Transaction::from_slice(tx_bytes) else {
-        return false;
+fn residual_provenance(
+    output: &CellOutput,
+    data: &[u8],
+    out_point: &OutPoint,
+    cache: &mut TxCache,
+) -> core::result::Result<bool, ProcessError> {
+    let Ok(cid) = CidArgs::decode(&output.lock().args().raw_data()) else {
+        return Ok(false);
+    };
+    let Ok(payload) = simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data) else {
+        return Ok(false);
+    };
+    if payload.residual_seq == 0 {
+        return Ok(payload.order_time == 0);
+    }
+    if payload.order_time == 0 || payload.residual_seq > MAX_RESIDUAL_SEQ {
+        return Ok(false);
+    }
+    verify_residual_lineage(output, data, out_point, &cid, &payload, cache, 0)
+}
+
+fn verify_residual_lineage(
+    output: &CellOutput,
+    data: &[u8],
+    out_point: &OutPoint,
+    cid: &CidArgs,
+    payload: &simple_orderbook_policy::PayloadV0,
+    cache: &mut TxCache,
+    depth: u64,
+) -> core::result::Result<bool, ProcessError> {
+    if depth > MAX_RESIDUAL_SEQ {
+        return Ok(false);
+    }
+    let tx_hash: [u8; 32] = out_point.tx_hash().unpack();
+    let index: u32 = out_point.index().unpack();
+    let fetched = match cache.get(&tx_hash) {
+        Ok(v) => v,
+        Err(GetTxError::Missing) => return Ok(false),
+        Err(GetTxError::Failed) => return Err(ProcessError::HostQueryFailed),
+    };
+    let Ok(tx) = Transaction::from_slice(&fetched.transaction) else {
+        return Ok(false);
     };
     let actual: [u8; 32] = tx.calc_tx_hash().unpack();
-    if &actual != tx_hash {
-        return false;
+    if actual != tx_hash {
+        return Ok(false);
     }
-    tx.raw().outputs().into_iter().any(|output| {
-        output
-            .type_()
-            .to_opt()
-            .map(|t| {
-                let h: [u8; 32] = t.calc_script_hash().unpack();
-                &h == process_type_hash
-            })
-            .unwrap_or(false)
-    })
+    let outputs = tx.raw().outputs();
+    let outputs_data = tx.raw().outputs_data();
+    if (index as usize) >= outputs.len() || (index as usize) >= outputs_data.len() {
+        return Ok(false);
+    }
+    let created = outputs.get(index as usize).expect("bounded");
+    let created_data = outputs_data.get(index as usize).expect("bounded");
+    if created.as_slice() != output.as_slice() || created_data.raw_data().as_ref() != data {
+        return Ok(false);
+    }
+    let Ok(created_cid) = CidArgs::decode(&created.lock().args().raw_data()) else {
+        return Ok(false);
+    };
+    if created_cid.process_type_hash != cid.process_type_hash {
+        return Ok(false);
+    }
+    if !creating_tx_spends_process_state(&tx, &cid.process_type_hash, cache)? {
+        return Ok(false);
+    }
+    let Some(parent) = find_parent_intention(&tx, output, data, cid, payload, cache)? else {
+        return Ok(false);
+    };
+    if parent.payload.residual_seq == 0 {
+        return Ok(parent.payload.order_time == 0 && payload.order_time == parent.confirm_height);
+    }
+    // Parent residual: recurse.
+    verify_residual_lineage(
+        &parent.output,
+        &parent.data,
+        &parent.out_point,
+        &parent.cid,
+        &parent.payload,
+        cache,
+        depth + 1,
+    )
+}
+
+struct ParentHit {
+    output: CellOutput,
+    data: Vec<u8>,
+    out_point: OutPoint,
+    cid: CidArgs,
+    payload: simple_orderbook_policy::PayloadV0,
+    confirm_height: u64,
+}
+
+fn child_asset_hash(output: &CellOutput) -> [u8; 32] {
+    match output.type_().to_opt() {
+        Some(t) => t.calc_script_hash().unpack(),
+        None => CKB_TYPE_HASH,
+    }
+}
+
+fn creating_tx_spends_process_state(
+    tx: &Transaction,
+    process_type_hash: &[u8; 32],
+    cache: &mut TxCache,
+) -> core::result::Result<bool, ProcessError> {
+    for input in tx.raw().inputs().into_iter() {
+        let prev = input.previous_output();
+        let prev_hash: [u8; 32] = prev.tx_hash().unpack();
+        let prev_index: u32 = prev.index().unpack();
+        let fetched = match cache.get(&prev_hash) {
+            Ok(v) => v,
+            Err(GetTxError::Missing) => continue,
+            Err(GetTxError::Failed) => return Err(ProcessError::HostQueryFailed),
+        };
+        let Ok(prev_tx) = Transaction::from_slice(&fetched.transaction) else {
+            continue;
+        };
+        let actual: [u8; 32] = prev_tx.calc_tx_hash().unpack();
+        if actual != prev_hash {
+            continue;
+        }
+        let outs = prev_tx.raw().outputs();
+        if (prev_index as usize) >= outs.len() {
+            continue;
+        }
+        let out = outs.get(prev_index as usize).expect("bounded");
+        if let Some(t) = out.type_().to_opt() {
+            let h: [u8; 32] = t.calc_script_hash().unpack();
+            if &h == process_type_hash {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn find_parent_intention(
+    tx: &Transaction,
+    child_output: &CellOutput,
+    _child_data: &[u8],
+    child_cid: &CidArgs,
+    child_payload: &simple_orderbook_policy::PayloadV0,
+    cache: &mut TxCache,
+) -> core::result::Result<Option<ParentHit>, ProcessError> {
+    let child_asset = child_asset_hash(child_output);
+    for input in tx.raw().inputs().into_iter() {
+        let prev = input.previous_output();
+        let prev_hash: [u8; 32] = prev.tx_hash().unpack();
+        let prev_index: u32 = prev.index().unpack();
+        let fetched = match cache.get(&prev_hash) {
+            Ok(v) => v,
+            Err(GetTxError::Missing) => continue,
+            Err(GetTxError::Failed) => return Err(ProcessError::HostQueryFailed),
+        };
+        let Ok(prev_tx) = Transaction::from_slice(&fetched.transaction) else {
+            continue;
+        };
+        let actual: [u8; 32] = prev_tx.calc_tx_hash().unpack();
+        if actual != prev_hash {
+            continue;
+        }
+        let outs = prev_tx.raw().outputs();
+        let outs_data = prev_tx.raw().outputs_data();
+        if (prev_index as usize) >= outs.len() || (prev_index as usize) >= outs_data.len() {
+            continue;
+        }
+        let out = outs.get(prev_index as usize).expect("bounded");
+        let data = outs_data
+            .get(prev_index as usize)
+            .expect("bounded")
+            .raw_data()
+            .to_vec();
+        let Ok(parent_cid) = CidArgs::decode(&out.lock().args().raw_data()) else {
+            continue;
+        };
+        if parent_cid.process_type_hash != child_cid.process_type_hash {
+            continue;
+        }
+        if parent_cid.entry.user_lock != child_cid.entry.user_lock {
+            continue;
+        }
+        let Ok(parent_payload) =
+            simple_orderbook_policy::decode_payload_v0(&parent_cid.entry.payload.data)
+        else {
+            continue;
+        };
+        if parent_payload
+            .residual_seq
+            .checked_add(1)
+            .map(|s| s != child_payload.residual_seq)
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        if parent_payload.target != child_payload.target
+            || parent_payload.price != child_payload.price
+            || parent_payload.slippage_bps != child_payload.slippage_bps
+        {
+            continue;
+        }
+        if child_asset_hash(&out) != child_asset {
+            continue;
+        }
+        let expected_time = if parent_payload.order_time != 0 {
+            parent_payload.order_time
+        } else if parent_payload.residual_seq == 0 {
+            fetched.block_number
+        } else {
+            continue;
+        };
+        if child_payload.order_time != expected_time {
+            continue;
+        }
+        return Ok(Some(ParentHit {
+            output: out,
+            data,
+            out_point: prev,
+            cid: parent_cid,
+            payload: parent_payload,
+            confirm_height: fetched.block_number,
+        }));
+    }
+    Ok(None)
 }
 
 /// One live Intention resolved for this round.
@@ -267,7 +476,7 @@ struct LiveOrder {
 
 /// SSRI handler for `Process.assemble`.
 ///
-/// Context from argv[1]; stdin fallback only if argv is absent.
+/// Context from argv[1] (argv-only; missing slot returns `ReadFailed`).
 /// Stdout: empty = none (skip this round); otherwise a complete molecule
 /// `Transaction` (`inputs`, `outputs`, `outputs_data`, `cell_deps`,
 /// `header_deps`, `witnesses`).
@@ -375,6 +584,7 @@ fn load_live_orders(
     process_lock_code: &[u8; 32],
 ) -> core::result::Result<Vec<LiveOrder>, ProcessError> {
     let mut live = Vec::with_capacity(selected.len());
+    let mut cache = TxCache::default();
     for (feed_seq, cell) in selected.iter().enumerate() {
         let Ok(op) = OutPoint::from_slice(&cell.out_point) else {
             continue;
@@ -382,6 +592,12 @@ fn load_live_orders(
         let Ok(item) = host::get_cell_by_out_point(&op) else {
             continue; // spent or unknown since the scan: leave it live
         };
+        // Context must agree with the live cell we actually match on.
+        if cell.output.as_slice() != item.output.as_slice()
+            || cell.data.as_slice() != item.data.as_slice()
+        {
+            continue;
+        }
         let lock = item.output.lock();
         let Ok(cid) = CidArgs::decode(&lock.args().raw_data()) else {
             continue;
@@ -410,7 +626,7 @@ fn load_live_orders(
         else {
             continue;
         };
-        if !residual_provenance_ok(cell) {
+        if !residual_provenance(&item.output, &item.data, &op, &mut cache)? {
             continue; // unverified residual: stays live, never matched
         }
         let Some(occupied) = cell_occupied(&item.output, item.data.len()) else {

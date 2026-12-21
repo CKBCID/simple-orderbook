@@ -58,6 +58,7 @@ pub const FEE_RATE_PERMILLE: u8 = 3;
 pub const TIMEOUT_BLOCKS: u64 = 25;
 
 /// One Intention cell plus the height that confirmed it.
+#[derive(Clone)]
 pub struct Intention {
     pub out_point: OutPoint,
     pub cell: CellOutputEx,
