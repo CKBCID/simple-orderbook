@@ -101,8 +101,14 @@ the sequencer can pass stdout through unchanged.
   height matches the residual's `order_time`. The guest caps the host payload
   at CKB `MAX_BLOCK_BYTES` (597_000) plus the 24-byte
   `TransactionQueryResult` wrapper, and rejects a larger length without
-  allocating it. Unverified residuals, and residuals whose creating history is
-  missing or unreadable (oversized / undecodable), are skipped (stay live).
+  allocating it. Lineage hash-checks each creating transaction and caches only
+  bounded facts: the block height, a short input list, output lengths and type
+  hashes, and cell copies of at most 2 KiB. The raw payload is dropped before
+  the next fetch, so witnesses, large outputs, and large `outputs_data` are
+  never retained. A creating transaction with a long input or output list is
+  re-read one field at a time. Unverified residuals, and residuals whose
+  creating history is missing or unreadable (oversized / undecodable), are
+  skipped (stay live).
   Transient host/RPC failure aborts the whole round (errno 5 / `Unavailable`)
   so the backend can retry — it is **not** treated as missing.
 - **Semantics:** Process classifies / selects Intentions and updates context.

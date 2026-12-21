@@ -50,10 +50,14 @@ struct Context;
 
 // ckb-std's default heap is 516 KiB, which cannot hold one chain-legal
 // `get_transaction` payload (up to 597_024 bytes; buddy-rounded to 1 MiB).
-// Lineage never retains more than one raw payload at a time: each fetch is
-// hashed with `TransactionReader`, reduced to inputs/outputs, and the raw
-// bytes are dropped. 2560 KiB covers that single 1 MiB block plus the rest
-// of the round, while the ELF image + 1 MiB stack still fit in 4 MiB.
+// Lineage hash-checks each creating transaction, keeps only bounded facts
+// (block height, short input lists, output lengths / type hashes, and cell
+// copies no larger than 2 KiB), and drops the raw payload before the next
+// fetch. Witnesses, large outputs, and large `outputs_data` are never retained.
+// Oversized input or output lists are re-read one field at a time after that
+// drop. Peak usage is one raw 1 MiB payload plus a cache capped at 128 KiB.
+// 2560 KiB covers those blocks, while the ELF image + 1 MiB stack still fit
+// in 4 MiB.
 const GUEST_FIXED_HEAP: usize = 4 * 1024;
 const GUEST_DYNAMIC_HEAP: usize = 2560 * 1024;
 ckb_std::default_alloc!(GUEST_FIXED_HEAP, GUEST_DYNAMIC_HEAP, 64);

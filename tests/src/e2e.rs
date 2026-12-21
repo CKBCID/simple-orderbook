@@ -1422,6 +1422,32 @@ fn large_creating_tx(output: &CellOutput, data: &[u8], salt: u8) -> Transaction 
     tx
 }
 
+/// Make a creating tx large by appending an extra output whose data is ~530 KiB.
+/// The original output stays at index 0.
+fn pad_tx_outputs_data(tx: &Transaction, pad_len: usize) -> Transaction {
+    let mut outputs: Vec<_> = tx.raw().outputs().into_iter().collect();
+    let mut outputs_data: Vec<_> = tx.raw().outputs_data().into_iter().collect();
+    outputs.push(outputs[0].clone());
+    outputs_data.push(vec![0u8; pad_len].pack());
+    let padded = Transaction::new_builder()
+        .raw(
+            tx.raw()
+                .as_builder()
+                .outputs(CellOutputVec::new_builder().set(outputs).build())
+                .outputs_data(outputs_data)
+                .build(),
+        )
+        .witnesses(tx.witnesses())
+        .build();
+    assert!(padded.as_slice().len() > OLD_TX_QUERY_CAP);
+    assert!(padded.as_slice().len() + 24 <= MAX_TX_QUERY_BYTES);
+    padded
+}
+
+fn large_outputs_data_creating_tx(output: &CellOutput, data: &[u8], salt: u8) -> Transaction {
+    pad_tx_outputs_data(&cell_creating_tx(output, data, salt), 530_000)
+}
+
 #[test]
 fn transient_get_transaction_failure_aborts_handle_and_assemble() {
     // Missing / unreadable history skips only that residual. errno 5 is a
@@ -1612,6 +1638,144 @@ fn two_live_residuals_with_large_parent_creating_txs_settle() {
     assert!(selected_contains(&selected, &residual2));
     let assembled =
         assemble_with_host(&scenario, &feed, host3).expect("both large-history residuals settle");
+    assert!(spent(&assembled, &residual1));
+    assert!(spent(&assembled, &residual2));
+}
+
+#[test]
+fn two_forged_residuals_pointing_to_large_outputs_data_do_not_oom() {
+    let scenario = Scenario::build();
+    let large_a =
+        large_outputs_data_creating_tx(&scenario.ask.cell.output, &scenario.ask.cell.data, 0xA1);
+    let large_b =
+        large_outputs_data_creating_tx(&scenario.bid.cell.output, &scenario.bid.cell.data, 0xB1);
+    let forged_a = ask_variant(
+        &scenario.ask,
+        tx_hash32(&large_a),
+        0xA4,
+        1,
+        ROOT_HEIGHT,
+        3_000,
+    );
+    let forged_b = ask_variant(
+        &scenario.ask,
+        tx_hash32(&large_b),
+        0xA5,
+        1,
+        ROOT_HEIGHT,
+        3_001,
+    );
+    let feed = vec![
+        forged_a.wire(),
+        forged_b.wire(),
+        scenario.ask.wire(),
+        scenario.bid.wire(),
+    ];
+    let host = host_with_txs(
+        &scenario,
+        &[&forged_a, &forged_b],
+        &[(&large_a, 3_000), (&large_b, 3_001)],
+    );
+    let selected = handle_selected(&scenario, &feed, host.clone());
+    assert!(!selected_contains(&selected, &forged_a));
+    assert!(!selected_contains(&selected, &forged_b));
+    assert!(selected_contains(&selected, &scenario.ask));
+    assert!(selected_contains(&selected, &scenario.bid));
+    let assembled =
+        assemble_with_host(&scenario, &feed, host).expect("honest ask and bid must still settle");
+    assert!(!spent(&assembled, &forged_a));
+    assert!(!spent(&assembled, &forged_b));
+    assert!(spent(&assembled, &scenario.ask));
+}
+
+#[test]
+fn two_live_residuals_with_large_outputs_data_histories_settle() {
+    let mut scenario = Scenario::build().with_amounts(2 * CKB as u128, BID_AMOUNT);
+    let ask_creating =
+        large_outputs_data_creating_tx(&scenario.ask.cell.output, &scenario.ask.cell.data, 0x11);
+    let bid_creating = cell_creating_tx(&scenario.bid.cell.output, &scenario.bid.cell.data, 0x22);
+    let state_creating = large_outputs_data_creating_tx(
+        &scenario.state_cell.output,
+        &scenario.state_cell.data,
+        0x33,
+    );
+    scenario.ask = rebind_intention(&scenario.ask, tx_hash32(&ask_creating), ROOT_HEIGHT);
+    scenario.bid = rebind_intention(&scenario.bid, tx_hash32(&bid_creating), ROOT_HEIGHT + 1);
+    scenario.state_out_point = PackedOutPoint::new_builder()
+        .tx_hash(tx_hash32(&state_creating).pack())
+        .index(0u32)
+        .build();
+
+    let host1 = host_with_txs(
+        &scenario,
+        &[],
+        &[
+            (&ask_creating, ROOT_HEIGHT),
+            (&bid_creating, ROOT_HEIGHT + 1),
+            (&state_creating, ROOT_HEIGHT),
+        ],
+    );
+    let assembled_r1 = assemble_with_host(
+        &scenario,
+        &[scenario.ask.wire(), scenario.bid.wire()],
+        host1,
+    )
+    .expect("round 1 partial fill");
+    let settlement1 = pad_tx_outputs_data(
+        &Transaction::from_slice(assembled_r1.as_molecule_bytes()).expect("tx"),
+        530_000,
+    );
+    let residual1 = extract_residual(&scenario, &settlement1);
+
+    let mut ask2 = ask_variant(&scenario.ask, [0u8; 32], 0xA2, 0, 0, ROOT_HEIGHT + 2);
+    let ask2_creating = large_outputs_data_creating_tx(&ask2.cell.output, &ask2.cell.data, 0x44);
+    ask2 = rebind_intention(&ask2, tx_hash32(&ask2_creating), ROOT_HEIGHT + 2);
+    let mut bid2 = scenario.bid.clone();
+    let bid2_creating = cell_creating_tx(&bid2.cell.output, &bid2.cell.data, 0x55);
+    bid2 = rebind_intention(&bid2, tx_hash32(&bid2_creating), ROOT_HEIGHT + 3);
+    let host2 = host_with_txs(
+        &scenario,
+        &[&ask2, &bid2],
+        &[
+            (&ask2_creating, ROOT_HEIGHT + 2),
+            (&bid2_creating, ROOT_HEIGHT + 3),
+            (&state_creating, ROOT_HEIGHT),
+        ],
+    );
+    let assembled_r2 =
+        assemble_with_host(&scenario, &[ask2.wire(), bid2.wire()], host2).expect("second partial");
+    let settlement2 = pad_tx_outputs_data(
+        &Transaction::from_slice(assembled_r2.as_molecule_bytes()).expect("tx"),
+        530_000,
+    );
+    let residual2 = extract_residual(&scenario, &settlement2);
+
+    let mut bid3 = scenario.bid.clone();
+    bid3.cell = ckb_cinnabar_calculator::skeleton::CellOutputEx::new(
+        bid3.cell.output.clone(),
+        encode_xudt_amount(BID_AMOUNT * 2),
+    );
+    let bid3_creating = cell_creating_tx(&bid3.cell.output, &bid3.cell.data, 0x66);
+    bid3 = rebind_intention(&bid3, tx_hash32(&bid3_creating), COMPETING_HEIGHT);
+
+    let feed = vec![residual1.wire(), residual2.wire(), bid3.wire()];
+    let host3 = host_with_txs(
+        &scenario,
+        &[&residual1, &residual2, &bid3],
+        &[
+            (&ask_creating, ROOT_HEIGHT),
+            (&ask2_creating, ROOT_HEIGHT + 2),
+            (&state_creating, ROOT_HEIGHT),
+            (&settlement1, SETTLEMENT_HEIGHT),
+            (&settlement2, SETTLEMENT_HEIGHT + 1),
+            (&bid3_creating, COMPETING_HEIGHT),
+        ],
+    );
+    let selected = handle_selected(&scenario, &feed, host3.clone());
+    assert!(selected_contains(&selected, &residual1));
+    assert!(selected_contains(&selected, &residual2));
+    let assembled = assemble_with_host(&scenario, &feed, host3)
+        .expect("both outputs_data-large residuals settle");
     assert!(spent(&assembled, &residual1));
     assert!(spent(&assembled, &residual2));
 }

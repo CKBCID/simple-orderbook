@@ -198,7 +198,10 @@ fn decode_tx_result(bytes: &[u8]) -> Result<TransactionQueryResult, GetTxError> 
 /// table required by [`parse_canonical_tx_query`].
 fn decode_tx_result_owned(mut data: Vec<u8>) -> Result<TransactionQueryResult, GetTxError> {
     let (block_number, tx_start, _) = parse_canonical_tx_query(&data)?;
-    data.drain(..tx_start);
+    // Shift the payload down in place. A second allocation would buddy-round
+    // another 1 MiB block for a chain-legal transaction.
+    data.copy_within(tx_start.., 0);
+    data.truncate(data.len() - tx_start);
     Ok(TransactionQueryResult {
         block_number,
         transaction: data,
@@ -214,8 +217,8 @@ fn decode_tx_result_owned(mut data: Vec<u8>) -> Result<TransactionQueryResult, G
 ///
 /// Allocation stays bounded: a length above [`MAX_TRANSACTION_BYTES`] is
 /// rejected without allocating that buffer. Large payloads are decoded in
-/// the load buffer so the guest heap keeps a single raw copy, which the
-/// lineage cache then drops after extracting inputs and outputs.
+/// the load buffer so the guest heap keeps a single raw copy, which lineage
+/// drops after reading fields through `TransactionReader`.
 pub fn get_transaction(tx_hash: &[u8; 32]) -> Result<TransactionQueryResult, GetTxError> {
     let mut buf = [0u8; 4096];
     match syscall_get_transaction(&mut buf, tx_hash) {
