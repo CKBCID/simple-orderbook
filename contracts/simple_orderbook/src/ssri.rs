@@ -149,6 +149,9 @@ pub fn handle_handler(
         if !is_selectable(cell) {
             continue; // stays live
         }
+        if !residual_provenance_ok(cell) {
+            continue; // unverified residual: stays live, never matched
+        }
         ctx.selected.push(cell.clone());
     }
     encode_context(&ctx)
@@ -177,6 +180,79 @@ fn is_selectable(cell: &IntentionCell) -> bool {
         None => CKB_TYPE_HASH,
     };
     current != simple_orderbook_policy::type_hash_of_target(&payload.target)
+}
+
+/// Residual provenance (audit P1 on simple-orderbook#2), checked off-chain.
+///
+/// A residual (`residual_seq > 0`) may inherit its `order_time` priority only
+/// if the transaction that created it also output this Process's TYPE_ID
+/// state cell. By TYPE_ID consensus such a transaction must have spent that
+/// state cell, which runs the Process lock `Verify`, so only a real Process
+/// settlement can produce it. A user-created Intention that merely claims
+/// `residual_seq = 1` was created by a plain user transaction without the
+/// state cell and is rejected here.
+///
+/// The creating transaction is fetched with the host `get_transaction` query
+/// (syscall 2377) keyed by the Intention's `out_point.tx_hash`, and its hash is
+/// recomputed to make sure the host returned that very transaction. First
+/// orders (`residual_seq == 0`) are not queried. Anything unverifiable
+/// (unknown transaction, undecodable bytes, hash mismatch) fails closed.
+///
+/// Trust boundary: this is an off-chain filter. On-chain `Verify` still
+/// accepts a settlement that a party submits directly, bypassing the
+/// Sequencer.
+fn residual_provenance_ok(cell: &IntentionCell) -> bool {
+    let Ok(output) = CellOutput::from_slice(&cell.output) else {
+        return false;
+    };
+    let Ok(cid) = CidArgs::decode(&output.lock().args().raw_data()) else {
+        return false;
+    };
+    let Ok(payload) = simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data) else {
+        return false;
+    };
+    if payload.residual_seq == 0 {
+        return true;
+    }
+    // A residual always carries the inherited (non-zero) order time.
+    if payload.order_time == 0 {
+        return false;
+    }
+    let Ok(op) = OutPoint::from_slice(&cell.out_point) else {
+        return false;
+    };
+    let tx_hash: [u8; 32] = op.tx_hash().unpack();
+    let Some(tx_bytes) = host::get_transaction(&tx_hash) else {
+        return false;
+    };
+    creating_tx_outputs_process_state(&tx_bytes, &tx_hash, &cid.process_type_hash)
+}
+
+/// `true` when `tx_bytes` is the molecule `Transaction` whose hash is
+/// `tx_hash` and one of its outputs has a type script hashing to
+/// `process_type_hash`.
+fn creating_tx_outputs_process_state(
+    tx_bytes: &[u8],
+    tx_hash: &[u8; 32],
+    process_type_hash: &[u8; 32],
+) -> bool {
+    let Ok(tx) = Transaction::from_slice(tx_bytes) else {
+        return false;
+    };
+    let actual: [u8; 32] = tx.calc_tx_hash().unpack();
+    if &actual != tx_hash {
+        return false;
+    }
+    tx.raw().outputs().into_iter().any(|output| {
+        output
+            .type_()
+            .to_opt()
+            .map(|t| {
+                let h: [u8; 32] = t.calc_script_hash().unpack();
+                &h == process_type_hash
+            })
+            .unwrap_or(false)
+    })
 }
 
 /// One live Intention resolved for this round.
@@ -334,6 +410,9 @@ fn load_live_orders(
         else {
             continue;
         };
+        if !residual_provenance_ok(cell) {
+            continue; // unverified residual: stays live, never matched
+        }
         let Some(occupied) = cell_occupied(&item.output, item.data.len()) else {
             continue;
         };

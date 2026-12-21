@@ -54,3 +54,66 @@ pub fn header_by_number(block_number: u64) -> Result<Header, ProcessError> {
 pub fn block_hash(block_number: u64) -> Result<Byte32, ProcessError> {
     get_block_hash(block_number).map_err(|_| ProcessError::HostQueryFailed)
 }
+
+/// CID host extension: packed molecule `Transaction` by tx hash (syscall 2377,
+/// same register layout and `syscall_load` convention as `get_header`).
+/// Served by the offline SSRI executor and the CID backend host; hosts without
+/// it answer with an error, which callers treat as "unknown".
+pub const SYS_GET_TRANSACTION: u64 = 2377;
+
+#[cfg(target_arch = "riscv64")]
+unsafe fn ecall_load(buf: &mut [u8], hash: &[u8; 32], len: &mut usize) -> u64 {
+    let mut a0 = buf.as_mut_ptr() as u64;
+    core::arch::asm!(
+        "ecall",
+        inout("a0") a0,
+        in("a1") len as *mut usize as u64,
+        in("a2") hash.as_ptr() as u64,
+        in("a3") 32u64,
+        in("a4") 0u64,
+        in("a5") 0u64,
+        in("a6") 0u64,
+        in("a7") SYS_GET_TRANSACTION,
+    );
+    a0
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+unsafe fn ecall_load(_buf: &mut [u8], _hash: &[u8; 32], _len: &mut usize) -> u64 {
+    u64::MAX
+}
+
+fn syscall_get_transaction(buf: &mut [u8], hash: &[u8; 32]) -> Result<usize, u64> {
+    let mut actual = buf.len();
+    let errno = unsafe { ecall_load(buf, hash, &mut actual) };
+    match errno {
+        0 if actual > buf.len() => Err(u64::MAX - 1), // LengthNotEnough marker
+        0 => Ok(actual),
+        other => Err(other),
+    }
+}
+
+/// Creating transaction of a cell, as packed molecule `Transaction` bytes.
+/// `None` when the host does not know it or the query fails.
+pub fn get_transaction(tx_hash: &[u8; 32]) -> Option<Vec<u8>> {
+    let mut buf = [0u8; 4096];
+    match syscall_get_transaction(&mut buf, tx_hash) {
+        Ok(len) => Some(buf[..len].to_vec()),
+        Err(e) if e == u64::MAX - 1 => {
+            // Learn the real size from the first call.
+            let mut probe_len = buf.len();
+            let errno = unsafe { ecall_load(&mut buf, tx_hash, &mut probe_len) };
+            if errno != 0 || probe_len <= buf.len() {
+                return None;
+            }
+            let mut data = alloc::vec![0u8; probe_len];
+            let len = syscall_get_transaction(&mut data, tx_hash).ok()?;
+            if len != probe_len {
+                return None;
+            }
+            data.truncate(len);
+            Some(data)
+        }
+        Err(_) => None,
+    }
+}

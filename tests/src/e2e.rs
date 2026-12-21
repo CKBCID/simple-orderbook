@@ -631,3 +631,323 @@ fn assemble_with_unmatched_xudt_order_still_verifies_when_state_fits_one_fee_cel
     top_up_state_fee(&mut skeleton);
     verify(&rpc, skeleton).expect("unmatched xUDT_1 must not break Verify on CKB/xUDT_2");
 }
+
+// ---------------------------------------------------------------------------
+// Residual provenance (audit P1): SSRI only lets a residual (residual_seq > 0)
+// inherit its order_time when its creating transaction output this Process's
+// TYPE_ID state cell.
+// ---------------------------------------------------------------------------
+
+use cid_process_executor::MockHost;
+use ckb_cinnabar_calculator::re_exports::ckb_types::packed::{
+    Bytes as PackedBytes, CellOutputVec, OutPoint as PackedOutPoint, RawTransaction,
+};
+use simple_orderbook_policy::encode_payload_v0;
+
+/// Height that confirmed the competing newer first-order ask.
+const NEWER_ASK_HEIGHT: u64 = 2_000;
+/// Original order time inherited by the genuine residual (earlier than the ask).
+const RESIDUAL_ORDER_TIME: u64 = 500;
+
+/// Copy of the scenario ask with a different payload, user tag and out point.
+fn ask_variant(
+    scenario: &Scenario,
+    tx_hash: [u8; 32],
+    user_tag: u8,
+    residual_seq: u64,
+    order_time: u64,
+    confirmation_block_number: u64,
+) -> crate::fixture::Intention {
+    let mut cid = CidArgs::decode(&scenario.ask.lock_args).expect("ask cid args");
+    let mut payload =
+        simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data).expect("ask payload");
+    payload.residual_seq = residual_seq;
+    payload.order_time = order_time;
+    cid.entry.payload.data = encode_payload_v0(&payload).expect("encode payload");
+    cid.entry.user_lock.args = vec![user_tag];
+    let lock_args = cid.encode().expect("encode cid args");
+    assert_eq!(
+        lock_args.len(),
+        scenario.ask.lock_args.len(),
+        "variant keeps the ask lock args length, so capacity stays valid"
+    );
+    let output = scenario
+        .ask
+        .cell
+        .output
+        .clone()
+        .as_builder()
+        .lock(
+            scenario
+                .ask
+                .cell
+                .output
+                .lock()
+                .as_builder()
+                .args(lock_args.clone().pack())
+                .build(),
+        )
+        .build();
+    crate::fixture::Intention {
+        out_point: PackedOutPoint::new_builder()
+            .tx_hash(tx_hash.pack())
+            .index(0u32)
+            .build(),
+        cell: ckb_cinnabar_calculator::skeleton::CellOutputEx::new(output, Vec::new()),
+        confirmation_block_number,
+        lock_args,
+    }
+}
+
+/// A transaction that created a cell. with_state adds this Process's TYPE_ID
+/// state cell output, as every real Process settlement does.
+fn creating_tx(scenario: &Scenario, with_state: bool, salt: u8) -> Transaction {
+    let mut outputs = vec![scenario
+        .ask
+        .cell
+        .output
+        .clone()
+        .as_builder()
+        .capacity((200 + u64::from(salt)) * CKB)
+        .build()];
+    let mut data = vec![PackedBytes::default()];
+    if with_state {
+        outputs.push(scenario.state_cell.output.clone());
+        data.push(scenario.state_cell.data.clone().pack());
+    }
+    Transaction::new_builder()
+        .raw(
+            RawTransaction::new_builder()
+                .outputs(CellOutputVec::new_builder().set(outputs).build())
+                .outputs_data(data)
+                .build(),
+        )
+        .witnesses(vec![PackedBytes::default()])
+        .build()
+}
+
+fn tx_hash32(tx: &Transaction) -> [u8; 32] {
+    tx.calc_tx_hash().unpack()
+}
+
+fn host_with(
+    scenario: &Scenario,
+    extra: &[&crate::fixture::Intention],
+    txs: &[Transaction],
+) -> MockHost {
+    let host = scenario.mock_host();
+    for intention in extra {
+        host.insert_cell_bytes(
+            intention.out_point.as_slice(),
+            intention.cell.output.as_slice(),
+            intention.cell.data.clone(),
+        )
+        .expect("insert extra intention");
+    }
+    for tx in txs {
+        host.insert_transaction_bytes(tx_hash32(tx), tx.as_slice().to_vec());
+    }
+    host
+}
+
+/// new_context -> handle (served by host) -> assemble (served by host).
+fn assemble_with_host(
+    scenario: &Scenario,
+    feed: &[IntentionCell],
+    host: MockHost,
+) -> Option<AssembledTx> {
+    let executor = ProcessExecutor::new(scenario.guest.clone());
+    let mut context = executor.new_context().expect("Process.new_context");
+    for chunk in feed.chunks(4) {
+        let encoded = encode_intention_list(chunk).expect("encode intention list");
+        context = executor
+            .handle_argv_with_host(&context, &encoded, host.clone())
+            .expect("Process.handle");
+    }
+    executor.assemble(&context, host).expect("Process.assemble")
+}
+
+fn spent(assembled: &AssembledTx, intention: &crate::fixture::Intention) -> bool {
+    let tx = Transaction::from_slice(assembled.as_molecule_bytes()).expect("parse assembled tx");
+    tx.raw()
+        .inputs()
+        .into_iter()
+        .any(|input| input.previous_output().as_slice() == intention.out_point.as_slice())
+}
+
+fn rpc_with(scenario: &Scenario, extra: &[(&crate::fixture::Intention, u64)]) -> FakeRpcClient {
+    let mut rpc = scenario.seed_rpc();
+    for (intention, height) in extra {
+        rpc.insert_fake_cell(
+            intention.out_point.clone(),
+            intention.cell.clone(),
+            Some(ckb_cinnabar_calculator::simulation::fake_header_view(
+                *height, *height, *height,
+            )),
+        );
+    }
+    rpc
+}
+
+fn skeleton_with(
+    scenario: &Scenario,
+    assembled: &AssembledTx,
+    extra: &[&crate::fixture::Intention],
+) -> TransactionSkeleton {
+    let tx = Transaction::from_slice(assembled.as_molecule_bytes()).expect("parse assembled tx");
+    let mut skeleton = TransactionSkeleton::from_packed_transaction(&tx);
+    for input in skeleton.inputs.iter_mut() {
+        let out_point = input.input.previous_output();
+        let cell = scenario
+            .cell_by_out_point(&out_point)
+            .cloned()
+            .or_else(|| {
+                extra
+                    .iter()
+                    .find(|i| i.out_point.as_slice() == out_point.as_slice())
+                    .map(|i| i.cell.clone())
+            })
+            .unwrap_or_else(|| panic!("assembled input is not a fixture cell: {out_point:?}"));
+        input.output = cell;
+        input.with_data = true;
+    }
+    skeleton
+}
+
+#[test]
+fn verified_real_residual_keeps_original_time_priority() {
+    let scenario = Scenario::build();
+    let created_by = creating_tx(&scenario, true, 1);
+    // Genuine residual of an ask first confirmed at height 500.
+    let residual = ask_variant(
+        &scenario,
+        tx_hash32(&created_by),
+        0xA2,
+        1,
+        RESIDUAL_ORDER_TIME,
+        1_500,
+    );
+    // Newer competing ask at the same price, confirmed at 2000.
+    let newer = ask_variant(&scenario, [0x05; 32], 0xA3, 0, 0, NEWER_ASK_HEIGHT);
+    // The residual is fed last, so feed order alone would not favour it.
+    let feed = vec![newer.wire(), scenario.bid.wire(), residual.wire()];
+    let host = host_with(&scenario, &[&newer, &residual], &[created_by]);
+    let assembled =
+        assemble_with_host(&scenario, &feed, host).expect("residual and bid must settle");
+
+    assert!(
+        spent(&assembled, &residual),
+        "verified residual inherits order_time 500 and wins priority"
+    );
+    assert!(
+        !spent(&assembled, &newer),
+        "newer ask at the same price must stay live"
+    );
+
+    let rpc = rpc_with(&scenario, &[(&residual, 1_500), (&newer, NEWER_ASK_HEIGHT)]);
+    let mut skeleton = skeleton_with(&scenario, &assembled, &[&residual, &newer]);
+    attach_deps_for(&scenario, &rpc, &mut skeleton, &[&residual, &newer]);
+    top_up_state_fee(&mut skeleton);
+    verify(&rpc, skeleton).expect("settlement with the real residual must verify");
+}
+
+fn forged_residual_case(creating: Option<Transaction>) {
+    let scenario = Scenario::build();
+    let forged_hash = creating.as_ref().map(tx_hash32).unwrap_or([0x06; 32]);
+    // Forged residual claiming the earliest possible time.
+    let forged = ask_variant(&scenario, forged_hash, 0xA4, 1, 1, 3_000);
+    // Legitimate first-order ask confirmed at 1000.
+    let feed = vec![forged.wire(), scenario.ask.wire(), scenario.bid.wire()];
+    let txs: Vec<Transaction> = creating.into_iter().collect();
+    let host = host_with(&scenario, &[&forged], &txs);
+    let assembled =
+        assemble_with_host(&scenario, &feed, host).expect("legitimate ask and bid must settle");
+
+    assert!(
+        !spent(&assembled, &forged),
+        "forged residual must be skipped by SSRI"
+    );
+    assert!(
+        spent(&assembled, &scenario.ask),
+        "legitimate ask must fill instead of the forged residual"
+    );
+    assert!(spent(&assembled, &scenario.bid));
+
+    let rpc = rpc_with(&scenario, &[(&forged, 3_000)]);
+    let mut skeleton = skeleton_with(&scenario, &assembled, &[&forged]);
+    attach_deps(&scenario, &rpc, &mut skeleton);
+    top_up_state_fee(&mut skeleton);
+    verify(&rpc, skeleton).expect("settlement of the legitimate orders must verify");
+}
+
+#[test]
+fn forged_residual_with_unknown_creating_tx_is_skipped() {
+    forged_residual_case(None);
+}
+
+#[test]
+fn forged_residual_created_without_process_state_is_skipped() {
+    let scenario = Scenario::build();
+    forged_residual_case(Some(creating_tx(&scenario, false, 2)));
+}
+
+#[test]
+fn residual_with_zero_order_time_is_skipped() {
+    let scenario = Scenario::build();
+    let created_by = creating_tx(&scenario, true, 3);
+    let bad = ask_variant(&scenario, tx_hash32(&created_by), 0xA5, 1, 0, 10);
+    let feed = vec![bad.wire(), scenario.bid.wire()];
+    let host = host_with(&scenario, &[&bad], &[created_by]);
+    assert!(
+        assemble_with_host(&scenario, &feed, host).is_none(),
+        "residual_seq > 0 with order_time 0 is not a valid residual"
+    );
+}
+
+/// attach_deps for settlements that may spend Intentions outside the scenario's
+/// ask / bid.
+fn attach_deps_for(
+    scenario: &Scenario,
+    rpc: &FakeRpcClient,
+    skeleton: &mut TransactionSkeleton,
+    extra: &[&crate::fixture::Intention],
+) {
+    let mut operations: Vec<Box<dyn Operation<FakeRpcClient>>> = vec![
+        Box::new(AddFakeContractCelldep {
+            name: GUEST_CONTRACT.to_string(),
+            contract_data: scenario.guest.clone(),
+            type_id_args: None,
+        }),
+        Box::new(AddFakeAlwaysSuccessCelldep {}),
+        Box::new(AddFakeContractCelldep {
+            name: XUDT_CONTRACT.to_string(),
+            contract_data: scenario.xudt.clone(),
+            type_id_args: None,
+        }),
+    ];
+    let intention_inputs: Vec<usize> = skeleton
+        .inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, input)| {
+            let op = input.input.previous_output();
+            scenario.is_intention(&op)
+                || extra
+                    .iter()
+                    .any(|i| i.out_point.as_slice() == op.as_slice())
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        intention_inputs.len(),
+        2,
+        "settlement spends both Intentions"
+    );
+    operations.extend(intention_inputs.into_iter().map(|input_index| {
+        Box::new(AddHeaderDepByInputIndex { input_index }) as Box<dyn Operation<FakeRpcClient>>
+    }));
+    TransactionCalculator::default()
+        .instruction(Instruction::new(operations))
+        .apply_skeleton(rpc, skeleton)
+        .expect("attach cell deps and header deps");
+}
