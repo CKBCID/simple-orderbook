@@ -780,11 +780,13 @@ fn verify_residual_lineage(
     payload: &simple_orderbook_policy::PayloadV0,
     cache: &mut TxCache,
 ) -> core::result::Result<bool, ProcessError> {
-    let mut owned_output = Some(output.clone());
-    let mut owned_data = Some(data.to_vec());
-    let mut owned_op = out_point.clone();
-    let mut owned_cid = cid.clone();
-    let mut owned_payload = payload.clone();
+    // Generation 0 borrows the caller's cell. Later parents are copied only
+    // when both output and data fit in the 2 KiB cache bound.
+    let mut owned_output: Option<CellOutput> = None;
+    let mut owned_data: Option<Vec<u8>> = None;
+    let mut owned_op: Option<OutPoint> = None;
+    let mut owned_cid: Option<CidArgs> = None;
+    let mut owned_payload: Option<simple_orderbook_policy::PayloadV0> = None;
     let mut owned_asset = child_asset_hash(output);
     let mut depth = 0u64;
     // Large parent bytes are decoded from the creating transaction and dropped
@@ -795,12 +797,23 @@ fn verify_residual_lineage(
         if depth > MAX_RESIDUAL_SEQ {
             return Ok(false);
         }
-        let tx_hash: [u8; 32] = owned_op.tx_hash().unpack();
-        let index: u32 = owned_op.index().unpack();
+        let current_op = owned_op.as_ref().unwrap_or(out_point);
+        let current_cid = owned_cid.as_ref().unwrap_or(cid);
+        let current_payload = owned_payload.as_ref().unwrap_or(payload);
+        let current_output = if depth == 0 {
+            Some(output)
+        } else {
+            owned_output.as_ref()
+        };
+        let current_data = if depth == 0 {
+            Some(data)
+        } else {
+            owned_data.as_deref()
+        };
+        let tx_hash: [u8; 32] = current_op.tx_hash().unpack();
+        let index: u32 = current_op.index().unpack();
         if !bytes_from_creating_tx {
-            let (Some(current_output), Some(current_data)) =
-                (owned_output.as_ref(), owned_data.as_ref())
-            else {
+            let (Some(current_output), Some(current_data)) = (current_output, current_data) else {
                 return Ok(false);
             };
             if !creating_output_matches(
@@ -816,21 +829,21 @@ fn verify_residual_lineage(
         let Some(input_len) = creating_tx_input_len(cache, &tx_hash)? else {
             return Ok(false);
         };
-        if let Some(current_output) = owned_output.as_ref() {
+        if let Some(current_output) = current_output {
             let Ok(created_cid) = CidArgs::decode(&current_output.lock().args().raw_data()) else {
                 return Ok(false);
             };
-            if created_cid.process_type_hash != owned_cid.process_type_hash {
+            if created_cid.process_type_hash != current_cid.process_type_hash {
                 return Ok(false);
             }
         }
         let Some((spends_state, parent)) = scan_creating_inputs(
             &tx_hash,
             input_len,
-            &owned_cid.process_type_hash,
+            &current_cid.process_type_hash,
             owned_asset,
-            &owned_cid,
-            &owned_payload,
+            current_cid,
+            current_payload,
             cache,
         )?
         else {
@@ -843,13 +856,12 @@ fn verify_residual_lineage(
             return Ok(false);
         };
         if parent.payload.residual_seq == 0 {
-            return Ok(
-                parent.payload.order_time == 0 && owned_payload.order_time == parent.confirm_height
-            );
+            return Ok(parent.payload.order_time == 0
+                && current_payload.order_time == parent.confirm_height);
         }
         depth = depth.saturating_add(1);
-        owned_op = parent.out_point.clone();
-        owned_payload = parent.payload.clone();
+        owned_op = Some(parent.out_point.clone());
+        owned_payload = Some(parent.payload.clone());
         owned_asset = parent.asset_hash;
         if let (Some(next_output), Some(next_data), Some(next_cid)) = (
             parent.output.clone(),
@@ -858,7 +870,7 @@ fn verify_residual_lineage(
         ) {
             owned_output = Some(next_output);
             owned_data = Some(next_data);
-            owned_cid = next_cid;
+            owned_cid = Some(next_cid);
             bytes_from_creating_tx = false;
         } else {
             let Some(next_cid) = decode_large_parent_fields(&parent)? else {
@@ -866,7 +878,7 @@ fn verify_residual_lineage(
             };
             owned_output = None;
             owned_data = None;
-            owned_cid = next_cid;
+            owned_cid = Some(next_cid);
             bytes_from_creating_tx = true;
         }
     }

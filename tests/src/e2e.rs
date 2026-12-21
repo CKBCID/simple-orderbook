@@ -2107,6 +2107,106 @@ fn residual_with_high_fanout_creating_history_settles() {
 }
 
 #[test]
+fn live_residual_with_large_xudt_data_walks_without_oom() {
+    // Classification accepts xUDT data longer than 16 bytes. Generation 0 must
+    // borrow that live buffer instead of cloning it beside the creating-tx fetch.
+    let mut scenario = Scenario::build().with_amounts(2 * CKB as u128, BID_AMOUNT);
+    let parent_creating =
+        cell_creating_tx(&scenario.bid.cell.output, &scenario.bid.cell.data, 0x11);
+    let state_creating =
+        cell_creating_tx(&scenario.state_cell.output, &scenario.state_cell.data, 0x33);
+    let parent = rebind_intention(&scenario.bid, tx_hash32(&parent_creating), ROOT_HEIGHT);
+    scenario.state_out_point = PackedOutPoint::new_builder()
+        .tx_hash(tx_hash32(&state_creating).pack())
+        .index(0u32)
+        .build();
+
+    let mut residual = residual_from_parent(&scenario.bid, 1, ROOT_HEIGHT, SETTLEMENT_HEIGHT);
+    let mut residual_data = residual.cell.data.clone();
+    // Larger than the 2 KiB lineage cache bound, and still small enough for
+    // the handle argv copies that already carry the fed cell.
+    residual_data.resize(16_384, 0);
+    let type_args =
+        residual.cell.output.type_().to_opt().map(|t| {
+            simple_orderbook_policy::packed_script_args_len(t.as_slice()).expect("type args")
+        });
+    let occupied =
+        occupied_capacity_shannons(residual.lock_args.len(), type_args, residual_data.len());
+    let residual_output = residual
+        .cell
+        .output
+        .clone()
+        .as_builder()
+        .capacity(occupied.saturating_add(CKB))
+        .build();
+    residual.cell = ckb_cinnabar_calculator::skeleton::CellOutputEx::new(
+        residual_output.clone(),
+        residual_data.clone(),
+    );
+
+    let settlement = Transaction::new_builder()
+        .raw(
+            RawTransaction::new_builder()
+                .inputs(
+                    ckb_cinnabar_calculator::re_exports::ckb_types::packed::CellInputVec::new_builder()
+                        .set(vec![
+                            ckb_cinnabar_calculator::re_exports::ckb_types::packed::CellInput::new_builder()
+                                .previous_output(scenario.state_out_point.clone())
+                                .build(),
+                            ckb_cinnabar_calculator::re_exports::ckb_types::packed::CellInput::new_builder()
+                                .previous_output(parent.out_point.clone())
+                                .build(),
+                        ])
+                        .build(),
+                )
+                .outputs(
+                    CellOutputVec::new_builder()
+                        .set(vec![
+                            scenario.state_cell.output.clone(),
+                            residual_output,
+                        ])
+                        .build(),
+                )
+                .outputs_data(vec![
+                    scenario.state_cell.data.clone().pack(),
+                    residual_data.pack(),
+                ])
+                .build(),
+        )
+        .witnesses(vec![[0x81u8].pack()])
+        .build();
+    assert!(
+        settlement.as_slice().len() + 24 <= MAX_TX_QUERY_BYTES,
+        "large live residual creating tx must stay chain-legal"
+    );
+    residual.out_point = PackedOutPoint::new_builder()
+        .tx_hash(tx_hash32(&settlement).pack())
+        .index(1u32)
+        .build();
+
+    let mut ask = scenario.ask.clone();
+    let ask_creating = cell_creating_tx(&ask.cell.output, &ask.cell.data, 0x55);
+    ask = rebind_intention(&ask, tx_hash32(&ask_creating), COMPETING_HEIGHT);
+
+    let feed = vec![residual.wire(), ask.wire()];
+    let host = host_with_txs(
+        &scenario,
+        &[&residual, &ask],
+        &[
+            (&parent_creating, ROOT_HEIGHT),
+            (&state_creating, ROOT_HEIGHT),
+            (&settlement, SETTLEMENT_HEIGHT),
+            (&ask_creating, COMPETING_HEIGHT),
+        ],
+    );
+    let selected = handle_selected(&scenario, &feed, host);
+    assert!(
+        selected_contains(&selected, &residual),
+        "handle must walk a live residual whose xUDT data exceeds the 2 KiB cache bound"
+    );
+}
+
+#[test]
 fn multi_gen_residual_fills_lineage_cache_and_settles() {
     // Each creating transaction retains enough small cell copies to fill the
     // 64 KiB round cache within a few generations. The walk then continues
