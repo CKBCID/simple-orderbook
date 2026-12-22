@@ -14,12 +14,12 @@ members = [
 ]
 
 [workspace.dependencies]
-# Pinned to dispatcher feat/process-timeout-from-state-cell (Process-configured
-# timeout + Intention confirmation height in the handle wire).
-cid-protocol = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "92d19be9c64136ba865c31deec8fbab27c68dc49", package = "cid-protocol" }
-cid-intention-filter = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "92d19be9c64136ba865c31deec8fbab27c68dc49", package = "cid-intention-filter" }
+# Pinned to dispatcher rev 9259c67 (`get_transaction` returns the committed
+# block number and distinguishes ItemMissing from Unavailable).
+cid-protocol = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "9259c677a84ac075392e264b93b6573a180cefcf", package = "cid-protocol" }
+cid-intention-filter = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "9259c677a84ac075392e264b93b6573a180cefcf", package = "cid-intention-filter" }
 # Offline SSRI host used by the guest-level e2e tests (tests/).
-cid-process-executor = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "92d19be9c64136ba865c31deec8fbab27c68dc49", package = "cid-process-executor" }
+cid-process-executor = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "9259c677a84ac075392e264b93b6573a180cefcf", package = "cid-process-executor" }
 
 ckb-cinnabar-verifier = { git = "https://github.com/ashuralyk/ckb-cinnabar", rev = "8cd49b0dea7306c61d2977a660491f896440251b" }
 # CKB-VM simulator + FakeRpc for the guest-level e2e tests (tests/).

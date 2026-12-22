@@ -73,6 +73,17 @@ pub fn fee_from_tx_molecule_len(molecule_len: u64) -> u64 {
 /// than 597_004 shannons.
 pub const MINER_FEE_RESERVE: u64 = 600_000;
 
+/// Maximum miner fee on-chain Verify allows the state cell to pay for a
+/// transaction whose size-derived minimum fee is `required_fee`.
+///
+/// Allows up to 2x `FEE_RATE` (for mempool congestion) while capping at
+/// [`MINER_FEE_RESERVE`], preventing a keyless spender or miner from draining
+/// the state cell via an inflated miner fee.
+#[inline]
+pub fn max_allowed_fee(required_fee: u64) -> u64 {
+    required_fee.saturating_mul(2).min(MINER_FEE_RESERVE)
+}
+
 /// Beneficiary / lock `hash_type` values CKB recognizes.
 #[inline]
 pub fn is_supported_script_hash_type(hash_type: u8) -> bool {

@@ -12,7 +12,7 @@ This tree was scaffolded by `cid process new` from the generic example Process i
 | Path | Role |
 |------|------|
 | `contracts/simple_orderbook/` | On-chain Process **lock** binary + SSRI handlers |
-| `contracts/simple_orderbook/src/main.rs` | `cinnabar_main!` entry: Verify root + SSRI method table |
+| `contracts/simple_orderbook/src/main.rs` | Custom entry: 2560 KiB guest heap, Verify root + SSRI method table |
 | `contracts/simple_orderbook/src/ssri.rs` | `Process.new_context`, `Process.batch`, `Process.handle`, `Process.assemble`, `Process.init_state` |
 | `contracts/simple_orderbook/src/verify.rs` | On-chain lock verification (Create / Transfer / Burn) |
 | `contracts/simple_orderbook/src/classify.rs` | Packed-cell wrappers over policy classification |
@@ -91,9 +91,32 @@ the sequencer can pass stdout through unchanged.
 - **argv:** `argv[1]` = current context bytes (hex), `argv[2]` = serde_molecule
   `IntentionList` (hex) — a single-field table wrapping a dynvec of
   `IntentionCell`. Parameters are hex-encoded because Molecule bytes contain
-  `0x00`. The legacy stdin `HandleRequest` is still accepted when the argv
-  slots are absent.
+  `0x00`. Missing argv slots return `ReadFailed`.
 - **stdout:** updated context as raw bytes
+- **Host:** must run with a real host (`handle_with_host` /
+  `handle_argv_with_host`). Residuals (`residual_seq > 0`) are provenance-
+  checked via `get_transaction` (syscall 2377): the creating transaction must
+  spend this Process's state cell, the output at `out_point.index` must equal
+  the live cell, and lineage is walked back to a first order whose confirmation
+  height matches the residual's `order_time`. The guest caps the host payload
+  at CKB `MAX_BLOCK_BYTES` (597_000) plus the 24-byte
+  `TransactionQueryResult` wrapper, and rejects a larger length without
+  allocating it. Lineage hash-checks each creating transaction and caches only
+  bounded facts: the block height, a short input list, output lengths and type
+  hashes, and a cell copy only when both the output and its data are at most
+  2 KiB. A spent parent is kept only under that same bound; a larger parent is
+  decoded from the hash-checked payload and dropped before the next fetch.
+  The round cache holds at most 48 creating transactions and 64 KiB of
+  metadata plus copies. Extra histories are still hash-checked and scanned,
+  but an uncached load returns only lengths, and the lineage walk drops those
+  facts before the next generation, so high fan-out or a deep residual chain
+  cannot fill the heap.
+  Witnesses, large outputs, large spent parent cells, and large `outputs_data`
+  are never retained. A long input list is re-read in 32-out-point batches.
+  Unverified residuals, and residuals whose creating history is missing or
+  unreadable (oversized / undecodable), are skipped (stay live).
+  Transient host/RPC failure aborts the whole round (errno 5 / `Unavailable`)
+  so the backend can retry — it is **not** treated as missing.
 - **Semantics:** Process classifies / selects Intentions and updates context.
   The sequencer is only an engine — it feeds cells and forwards context; it
   does **not** run business classification. Selected order is the actual feed
@@ -108,15 +131,17 @@ the sequencer can pass stdout through unchanged.
 
 ### `Process.assemble`
 
-- **argv:** `argv[1]` = final context bytes (hex); stdin is only the fallback
-  when the argv slot is absent.
+- **argv:** `argv[1]` = final context bytes (hex). A missing argv slot returns
+  `ReadFailed`.
 - **stdout:** empty = **none** (skip this round); otherwise complete molecule
   `Transaction` (`inputs`, `outputs`, `outputs_data`, `cell_deps`,
   `header_deps`, `witnesses`)
 - May spend all, some, or none of the Intentions that were fed this round.
 - Locates the live Process state cell via host indexer search (TYPE_ID prefix
   matched to Intention `process_type_hash`). Intention inputs are loaded live;
-  a failed lookup aborts the round.
+  a failed lookup aborts the round. Context output/data that disagree with the
+  live cell are skipped. Residuals are provenance-checked the same way as in
+  `handle` (live out point / output / data, lineage via `get_transaction`).
 - The scaffold leaves `cell_deps` and `header_deps` empty and charges the
   Process cell for the serialized transaction it returns. The host may merge
   `cell_deps` for CID, Process, and any xUDT before submission, and **must**
