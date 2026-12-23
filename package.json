@@ -10,8 +10,6 @@
     "typecheck": "pnpm --filter @simple-orderbook/web typecheck",
     "test": "pnpm --filter @simple-orderbook/web test",
     "check:web": "pnpm test && pnpm build",
-    "video:studio": "pnpm --filter @simple-orderbook/video studio",
-    "video:render": "pnpm --filter @simple-orderbook/video render",
     "check": "pnpm check:web && cargo test --locked"
   }
 }

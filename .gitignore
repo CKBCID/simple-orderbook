@@ -13,6 +13,6 @@ node_modules/
 .env.local
 .env.*.local
 
-# Local video exports
-/apps/video/out/
+# Local video project and exports
+/apps/video/
 *.mp4

@@ -10,7 +10,7 @@ transactions while keeping its limit price and priority.
 
 [![Watch Orderbook × CID on Google Drive. Sprout follows a trade from order placement to settlement on CKB. Duration 2 minutes 10 seconds.](docs/orderbook-cid-cover.png)][film]
 
-[Watch on Google Drive][film] · English narration with [Chinese](apps/video/subtitles/orderbook-cid.zh.srt) and [English](apps/video/subtitles/orderbook-cid.en.srt) subtitles
+[Watch on Google Drive][film] · English narration with Chinese and English subtitles
 
 [film]: https://drive.google.com/file/d/1P1Onurhi3_8glFrEj7GZZ4shd3QV-Elp/view?usp=drivesdk
 
@@ -21,7 +21,6 @@ transactions while keeping its limit price and priority.
 
 The first trade uses an [offline contract test](tests/src/e2e.rs). The larger
 market and second buyer illustrate how the design scales to multiple orders.
-See the [animation project](apps/video/README.md) for the full timeline and render commands.
 
 ## How Orderbook fits into CID and CKB
 
@@ -109,7 +108,6 @@ broadcast transactions. Use testnet for any on-chain tests.
 | Path | Contents |
 |---|---|
 | [apps/web](apps/web/) | React trading UI, domain model and mock adapter |
-| [apps/video](apps/video/) | Remotion scenes, narration and bilingual subtitles |
 | [contracts/simple_orderbook](contracts/simple_orderbook/) | RISC-V Process with off-chain SSRI and on-chain Verify |
 | [crates/simple-orderbook-policy](crates/simple-orderbook-policy/) | Order format, matching engine, fees and shared settlement planner |
 | [tests](tests/) | SSRI and CKB-VM integration tests |
