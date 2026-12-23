@@ -2,3 +2,16 @@
 /build
 **/*.rs.bk
 .DS_Store
+
+# Web workspace
+node_modules/
+.pnpm-store/
+/apps/web/dist/
+/apps/web/coverage/
+*.tsbuildinfo
+.env
+.env.local
+.env.*.local
+
+# Local Remotion exports
+/apps/video/out/
