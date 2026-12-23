@@ -430,6 +430,62 @@ mod tests {
         assert_eq!(check_settlement(&partial_view()), Ok(()));
     }
 
+    fn assert_large_xudt_payment(input: SettleInput, expected_net: u128, expected_fee: u128) {
+        let plan = plan_settlement(&input).expect("large xUDT payment must settle");
+        assert_eq!(plan.fills.len(), input.orders.len() - 1);
+        assert_eq!(plan.xudt_fees, [(XUDT, expected_fee)]);
+        assert_capacity_conserved(&input, &plan);
+
+        let mut view = strict_view_from_plan(&input, &plan);
+        assert_eq!(check_settlement(&view), Ok(()));
+        let seller = &input.orders[0].user_lock;
+        let mut receipts = view
+            .outputs
+            .iter_mut()
+            .filter(|o| o.asset == XUDT && &o.lock == seller);
+        let receipt = receipts.next().expect("seller xUDT receipt");
+        assert!(receipts.next().is_none());
+        assert!(receipt.amount_min > u128::from(u64::MAX));
+        assert_eq!(receipt.amount_min, expected_net);
+        assert_eq!(receipt.capacity, receipt.occupied);
+
+        // Verify must compare all 128 bits even when the low 64 bits match.
+        receipt.amount_min &= u128::from(u64::MAX);
+        assert_eq!(check_settlement(&view), Err(CheckError::OutputMismatch));
+    }
+
+    #[test]
+    fn large_xudt_payment_from_single_fill() {
+        // 500 CKB at 1.0010 pays 500.5 xUDT gross, 498.9985 after 3 per mille.
+        let price = 100_100_000;
+        let input = settle_input(
+            alloc::vec![
+                order(true, price, 500 * CKB, 10, 0),
+                order(false, price, 500_500_000_000_000_000_000, 20, 1),
+            ],
+            50_000_0000_0000,
+        );
+        assert_large_xudt_payment(
+            input,
+            498_998_500_000_000_000_000,
+            1_501_500_000_000_000_000,
+        );
+    }
+
+    #[test]
+    fn large_xudt_payment_from_aggregated_fills() {
+        // Both 9.97 xUDT payments fit u64 individually, but their sum does not.
+        let input = settle_input(
+            alloc::vec![
+                order(true, PRICE_SCALE, 20 * CKB, 10, 0),
+                order(false, PRICE_SCALE, 10 * XUDT_UNIT, 20, 1),
+                order(false, PRICE_SCALE, 10 * XUDT_UNIT, 30, 2),
+            ],
+            50_000_0000_0000,
+        );
+        assert_large_xudt_payment(input, 19_940_000_000_000_000_000, 60_000_000_000_000_000);
+    }
+
     #[test]
     fn ckb_residual_holds_exactly_its_remaining_amount() {
         // A large CKB ask partially filled: the freed CKB fee (360 CKB at 3‰)
