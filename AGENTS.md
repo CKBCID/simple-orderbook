@@ -11,6 +11,9 @@ This tree was scaffolded by `cid process new` from the generic example Process i
 
 | Path | Role |
 |------|------|
+| `Makefile` | Root commands for contract builds, tests, web development and cleanup |
+| `contracts/simple_orderbook/Makefile` | RISC-V compiler flags, Clang selection and binary output |
+| `apps/web/` | React web demo and mock Orderbook adapter |
 | `contracts/simple_orderbook/` | On-chain Process **lock** binary + SSRI handlers |
 | `contracts/simple_orderbook/src/main.rs` | Custom entry: 2560 KiB guest heap, Verify root + SSRI method table |
 | `contracts/simple_orderbook/src/ssri.rs` | `Process.new_context`, `Process.batch`, `Process.handle`, `Process.assemble`, `Process.init_state` |
@@ -212,27 +215,31 @@ explicitly ask for one. How `--payload-hex` is produced is the caller’s job.
 
 ## Build and test
 
-Prerequisites: Rust stable (see `rust-toolchain.toml`), `riscv64imac-unknown-none-elf`
-target, clang 16+ for `TARGET_CC`.
+Run the root Makefile targets from the repository root. Use stable Rust
+(see `rust-toolchain.toml`) and Clang 16+ with RISC-V support. For web commands
+and `make check`, use Node.js 22.13+ and pnpm 10.15.1 and run
+`pnpm install --frozen-lockfile` once.
 
 ```bash
-# Install RISC-V target
-make -C contracts/simple_orderbook prepare
-
-# Build Process RISC-V binary → ../../build/release/simple_orderbook
-make -C contracts/simple_orderbook build
-
-# Host policy unit tests (no contract link)
-cargo test -p simple-orderbook-policy
-
-# Guest-level end-to-end: Process.handle/assemble in the offline SSRI executor,
-# then the returned transaction verified in a native CKB-VM with this contract
-# as the Process lock (needs the RISC-V binary above)
-cargo test -p simple-orderbook-tests
+make prepare   # Install the riscv64imac-unknown-none-elf target once
+make build     # Default target. Build all contracts into build/release/
+make test      # Host policy unit tests only
+make test-e2e  # Build contracts, then run the offline SSRI and CKB-VM suite
+make web       # Start the Vite dev server
+make check     # Run make test, make test-e2e and pnpm check:web
+make clean     # Run cargo clean and remove build/release/ and apps/web/dist/
 ```
 
-`tests/` is **not** a default member, so plain `cargo test` stays host-only; it
-fails with a clear message when `build/release/simple_orderbook` is missing.
+Keep contract-specific build settings in `contracts/*/Makefile`. The root
+`prepare` and `build` targets delegate to each one with `$(MAKE) -C`, preserving
+the entry points used by `cid process build` and CI. Keep the root targets
+phony so the existing `build/` directory cannot suppress a build. Root Cargo
+commands default to `--locked`. Override flags on the command line when needed,
+for example `make build CLANG=clang-18 CARGO_ARGS="--locked --offline"`.
+
+Plain `cargo test` runs only the host policy tests. For a single guest test,
+run `make build` before `cargo test --locked -p simple-orderbook-tests <filter>`.
+The guest suite loads `build/release/simple_orderbook` from disk.
 
 What the e2e suite pins down:
 
