@@ -5,7 +5,7 @@ The [mock adapter](src/adapters/mock.ts) keeps balances, orders and receipts
 in memory. Reloading restores the sample session. The demo uses seeded fills
 and performs no matching, RPC calls, wallet signing or broadcasting.
 
-[Watch the trading demo (MP4)](../../docs/orderbook-demo.mp4?raw=true) · [How Orderbook uses CID](../../README.md)
+[How Orderbook uses CID](../../README.md)
 
 ![Selecting a price, reviewing a swap and inspecting orders in the web demo](../../docs/orderbook-demo.gif)
 

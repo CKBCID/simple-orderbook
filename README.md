@@ -4,13 +4,15 @@ A CKB / xUDT limit order book built with [Common Intention Dispatch (CID)](https
 A trader signs once to place an order. The order can then fill across multiple
 transactions while keeping its limit price and priority.
 
-[Watch the animation](docs/orderbook-cid.mp4?raw=true) · [Run the web demo](#web-app) · [Replay a partial fill](#a-partial-fill-in-numbers) · [Build the contract](#rust-build-and-tests)
+[Watch the animation][film] · [Run the web demo](#web-app) · [Replay a partial fill](#a-partial-fill-in-numbers) · [Build the contract](#rust-build-and-tests)
 
 ## Orderbook × CID animation
 
-Follow Sprout through a trade in **2 minutes 10 seconds** with English
-narration and subtitles in [Chinese](apps/video/subtitles/orderbook-cid.zh.srt)
-and [English](apps/video/subtitles/orderbook-cid.en.srt).
+[![Watch Orderbook × CID on Google Drive. Sprout follows a trade from order placement to settlement on CKB. Duration 2 minutes 10 seconds.](docs/orderbook-cid-cover.png)][film]
+
+[Watch on Google Drive][film] · English narration with Chinese and English subtitles
+
+[film]: https://drive.google.com/file/d/1P1Onurhi3_8glFrEj7GZZ4shd3QV-Elp/view?usp=drivesdk
 
 | Chapter | What happens |
 |---|---|
@@ -19,7 +21,6 @@ and [English](apps/video/subtitles/orderbook-cid.en.srt).
 
 The first trade uses an [offline contract test](tests/src/e2e.rs). The larger
 market and second buyer illustrate how the design scales to multiple orders.
-See the [animation project](apps/video/README.md) for the full timeline and render commands.
 
 ## How Orderbook fits into CID and CKB
 
@@ -80,7 +81,7 @@ pnpm dev
 ```
 
 Open the URL printed by Vite. Run `pnpm check:web` for tests and a production
-build, or [watch the trading demo](docs/orderbook-demo.mp4?raw=true).
+build, or [preview the trading UI](apps/web/README.md).
 The [adapter guide](apps/web/README.md#connecting-a-data-source) explains
 how a live implementation would supply orders, balances and trade history.
 
@@ -107,7 +108,6 @@ broadcast transactions. Use testnet for any on-chain tests.
 | Path | Contents |
 |---|---|
 | [apps/web](apps/web/) | React trading UI, domain model and mock adapter |
-| [apps/video](apps/video/) | Remotion scenes, narration and bilingual subtitles |
 | [contracts/simple_orderbook](contracts/simple_orderbook/) | RISC-V Process with off-chain SSRI and on-chain Verify |
 | [crates/simple-orderbook-policy](crates/simple-orderbook-policy/) | Order format, matching engine, fees and shared settlement planner |
 | [tests](tests/) | SSRI and CKB-VM integration tests |
