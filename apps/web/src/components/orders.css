@@ -1,0 +1,922 @@
+#records {
+  grid-area: records;
+  min-width: 0;
+  padding: 0 7px 5px;
+  border: 2px solid var(--rim);
+  border-radius: 8px;
+  box-shadow: 0 3px var(--cast);
+  background: var(--bg);
+}
+#records .tabs,
+#records .tabs nav {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+#records .tabs {
+  margin-inline: 15px;
+  height: 54px;
+  justify-content: space-between;
+}
+#records .tabs nav {
+  height: 100%;
+}
+#records [role='tab'] {
+  --icon-fill: var(--bg);
+  height: 100%;
+  font-size: 16px;
+  line-height: 1.25;
+  font-weight: 650;
+  color: var(--mut);
+  gap: 7px;
+  white-space: nowrap;
+}
+#records [role='tab']:hover {
+  color: var(--press);
+}
+#records [role='tab'][aria-selected='true'] {
+  --icon-fill: var(--cube-lite);
+  color: var(--g);
+}
+:root.light #records [role='tab'][aria-selected='true'] {
+  --icon-fill: #b3f674;
+}
+#records .tab-icon {
+  --entrance: 520ms;
+  width: 20px;
+  height: 18px;
+  overflow: visible;
+  stroke: none;
+  color: inherit;
+}
+#records .tab-icon path {
+  transition: fill 140ms ease;
+}
+#records #history .tab-icon {
+  width: 17px;
+  height: 17px;
+}
+
+/* Selection starts the entrance once. Deselecting cancels both animations. */
+#orders[aria-selected='true'] .tab-icon {
+  transform-origin: 50% 90%;
+  animation: ledger-sprout-rise var(--entrance) ease-out;
+}
+#orders[aria-selected='true'] .sprout-leaves {
+  transform-origin: 5.5px 6px;
+  animation: ledger-leaf-sway 3.6s ease-in-out var(--entrance) infinite;
+}
+#history[aria-selected='true'] .clock-hand {
+  transform-origin: 5.5px 6.5px;
+  animation:
+    ledger-clock-wind var(--entrance) cubic-bezier(0.28, 0.5, 0.26, 1.22),
+    ledger-clock-tick 12s steps(12) var(--entrance) infinite;
+}
+@keyframes ledger-sprout-rise {
+  18% {
+    transform: scale(1.08, 0.76);
+  }
+  50% {
+    transform: rotate(-10deg) scale(1.04, 1.18);
+  }
+  78% {
+    transform: rotate(5deg) scale(1, 0.96);
+  }
+}
+@keyframes ledger-leaf-sway {
+  8% {
+    transform: rotate(-11deg);
+  }
+  18% {
+    transform: rotate(8deg);
+  }
+  27%,
+  100% {
+    transform: rotate(0);
+  }
+}
+@keyframes ledger-clock-wind {
+  from {
+    transform: rotate(-1turn);
+  }
+  to {
+    transform: rotate(0);
+  }
+}
+@keyframes ledger-clock-tick {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+#filter,
+#entries .cancel {
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  box-shadow: 0 2px var(--key);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+  color: var(--press);
+}
+#filter {
+  flex: none;
+  gap: 9px;
+  padding: 5px 11px;
+  min-height: 30px;
+  color: var(--txt);
+}
+#filter .filter-short {
+  display: none;
+}
+#filter svg,
+.point svg,
+.side svg {
+  width: 14px;
+  height: 14px;
+}
+#filter:hover,
+#directions button:hover {
+  background: var(--tag);
+}
+#filter:active,
+#entries .cancel:active {
+  transform: translateY(1px);
+  box-shadow: none;
+}
+#directions {
+  position: fixed;
+}
+@supports (position-try-fallbacks: flip-block) {
+  #filter {
+    anchor-name: --filter-trigger;
+  }
+  #directions {
+    position-anchor: --filter-trigger;
+    top: calc(anchor(bottom) + 6px);
+    right: anchor(right);
+    position-try-fallbacks: flip-block;
+  }
+}
+#empty {
+  padding: 46px 0;
+  text-align: center;
+  color: var(--mut);
+}
+
+/* Both tabs share the same column widths, including the price after the timestamp. */
+#ledger {
+  --pad: clamp(11px, 1vw, 20px);
+  --tx-size: 13px;
+  --meta-size: 13px;
+  --digits: 14px;
+  width: 100%;
+  border-spacing: 0;
+  border-collapse: separate;
+  table-layout: fixed;
+  text-align: left;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+#ledger th,
+#ledger td {
+  padding: 0 var(--pad);
+  vertical-align: middle;
+}
+#ledger th {
+  height: 36px;
+  color: var(--mut);
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--lift);
+}
+#ledger th small {
+  color: inherit;
+  font-size: 11px;
+}
+#ledger th:first-child {
+  border-radius: 6px 0 0 6px;
+}
+#ledger th:last-child {
+  border-radius: 0 6px 6px 0;
+}
+#ledger th.entry-side {
+  width: 7.5%;
+}
+#ledger th.entry-time {
+  width: calc(146px + 2 * var(--pad));
+}
+#ledger th.entry-price {
+  width: clamp(99px, 7.7vw, 132px);
+}
+#ledger th.entry-state {
+  width: 13%;
+}
+#ledger th.entry-block {
+  width: 12.5%;
+}
+#ledger th.entry-cell {
+  width: 16%;
+}
+#ledger th.entry-action {
+  width: 9%;
+}
+#ledger .entry-side,
+#ledger .entry-action {
+  padding: 0;
+  text-align: center;
+}
+#ledger .entry-price,
+#ledger .entry-size,
+#ledger .entry-left {
+  text-align: right;
+}
+#ledger .entry-state {
+  text-align: center;
+  padding-inline: calc(var(--pad) * 2.15);
+}
+#ledger .entry-cell {
+  padding-inline: var(--pad) 3px;
+}
+#ledger .entry-block {
+  padding-left: calc(var(--pad) * 1.3);
+}
+#entries .is-bid {
+  --tone: var(--g);
+  --tint: color-mix(in srgb, var(--buy) 11%, var(--bg));
+}
+#entries .is-ask {
+  --tone: var(--r);
+  --tint: color-mix(in srgb, var(--sell) 11%, var(--bg));
+}
+#entries .ledger-row,
+#entries .entry-meta {
+  cursor: pointer;
+}
+#entries .ledger-row td {
+  height: 49px;
+  transition: background-color 0.16s;
+}
+#entries tr + .ledger-row td {
+  border-top: 1px solid var(--line);
+}
+#entries .ledger-row:hover td,
+#entries .ledger-row:has(:focus-visible, [aria-expanded='true']) td {
+  background-color: color-mix(in srgb, var(--tint) 40%, var(--bg));
+}
+#entries .show-more {
+  width: 100%;
+  min-height: 36px;
+  color: var(--tone);
+  gap: 3px;
+}
+#entries .show-more:focus-visible {
+  outline-offset: -3px;
+}
+.show-more .chevron {
+  width: 12px;
+  height: 12px;
+  transition: transform 0.16s;
+}
+.show-more[aria-expanded='true'] .chevron {
+  transform: rotate(180deg);
+}
+#entries .side,
+.cancel-dialog .side,
+#entries .paid {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 4px;
+  background: var(--tint);
+  font-size: 13px;
+  font-weight: 630;
+  line-height: 1;
+}
+#entries .side.r svg,
+.cancel-dialog .side.r svg {
+  transform: scaleY(-1);
+}
+#entries .paid {
+  gap: 3px;
+  padding-inline: 8px;
+  color: var(--tone);
+  font-size: 12px;
+}
+#entries .paid svg {
+  width: 13px;
+  height: 13px;
+}
+#entries .cancel {
+  padding: 0 14px;
+  min-height: 28px;
+  background: var(--bg);
+}
+#entries .cancel:enabled:hover {
+  color: var(--base);
+  background: var(--fill);
+  border-color: var(--fill);
+}
+#entries .cancel:disabled,
+.cancel-dialog button:disabled {
+  opacity: 0.5;
+}
+#entries .entry-price,
+#entries .entry-size,
+#entries .entry-left {
+  font: 600 var(--digits)/1.2 var(--mono, inherit);
+  letter-spacing: -0.15px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#entries .entry-price {
+  color: var(--tone);
+  font-size: 14px;
+  font-weight: 640;
+}
+#entries time,
+.cancel-dialog time,
+#entries .block-number {
+  color: var(--mut);
+  font: 450 var(--meta-size, 12px)/1.35 var(--mono, inherit);
+  font-variant-numeric: tabular-nums;
+}
+#entries time {
+  white-space: normal;
+  display: inline-block;
+}
+#entries .entry-block .block-number {
+  color: var(--txt);
+  font-weight: 550;
+}
+#entries .meter {
+  --span: 10%;
+  height: 7px;
+  width: 100%;
+  max-width: 144px;
+  margin-inline: auto;
+  background-color: color-mix(in srgb, var(--tone) 16%, var(--bg));
+  mask: repeating-linear-gradient(
+    90deg,
+    #000 0 calc(var(--span) - 1.5px),
+    transparent calc(var(--span) - 1.5px) var(--span)
+  );
+}
+#entries .meter i {
+  display: block;
+  height: 100%;
+  background: var(--tone);
+}
+
+.point,
+.tx-link {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  vertical-align: middle;
+  font: 500 var(--tx-size, 12px)/1.15 var(--mono, inherit);
+  white-space: nowrap;
+}
+.tx-link {
+  text-decoration: none;
+  color: var(--g);
+  min-height: 30px;
+  letter-spacing: -0.18px;
+  gap: 5px;
+}
+.tx-link:hover {
+  color: var(--press);
+  text-decoration: underline dotted;
+  text-underline-offset: 4px;
+}
+.copy-point {
+  width: 26px;
+  min-height: 31px;
+  color: var(--mut);
+}
+.copy-point:hover {
+  color: var(--g);
+}
+.point input {
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+  color: var(--txt);
+  background: var(--bg);
+  width: 100%;
+  user-select: all;
+}
+#ledger .more-row td {
+  padding: 10px 18px;
+  background: color-mix(in srgb, var(--tint) 24%, var(--bg));
+  white-space: normal;
+}
+.record-meta,
+.record-meta > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.order,
+.cell-body {
+  container-type: inline-size;
+  min-width: 0;
+}
+dialog.panel.level-dialog {
+  width: min(580px, calc(100vw - 20px));
+}
+.cell-details summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
+  padding-block: 10px;
+}
+.cell-details summary::-webkit-details-marker {
+  display: none;
+}
+.cell-details[open] summary > svg {
+  transform: rotate(180deg);
+}
+.cell-details[open] summary {
+  border-bottom: 1px solid var(--line);
+}
+.cell-body {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.cell-body .full-point {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  color: var(--txt);
+}
+.full-point b {
+  margin-right: 9px;
+  font-weight: 650;
+}
+.cell-body .tx-hash {
+  min-width: 0;
+  margin-right: 4px;
+  user-select: all;
+  white-space: normal;
+  word-break: break-all;
+  font: 500 12px/1.5 ui-monospace, Menlo, Consolas, monospace;
+}
+.full-point .copy-point,
+.full-point .tx-link {
+  flex: none;
+  width: 28px;
+  justify-content: center;
+  color: var(--g);
+  border-radius: 5px;
+}
+.full-point .copy-point:hover,
+.full-point .tx-link:hover {
+  background: var(--tag);
+}
+.full-point [role='status'] {
+  color: var(--mut);
+  font-size: 11px;
+  white-space: normal;
+}
+.cell-body dl {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 3px 0 5px;
+}
+.cell-body dt,
+.cell-body p {
+  color: var(--mut);
+  font-size: 12px;
+  margin-block: 8px 3px;
+}
+.cell-body dd {
+  font-weight: 550;
+  margin: 0;
+}
+@container (max-width: 660px) {
+  .cell-body .full-point {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    padding-block: 6px 2px;
+  }
+  .full-point b,
+  .full-point [role='status'] {
+    grid-column: 1 / -1;
+  }
+  .full-point .copy-point,
+  .full-point .tx-link {
+    width: 32px;
+    min-height: 34px;
+  }
+}
+@container (max-width: 540px) {
+  .cell-details summary {
+    flex-wrap: wrap;
+  }
+  .cell-body dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px 10px;
+  }
+}
+
+.cancel-dialog {
+  width: min(386px, 94vw);
+  font-size: 14px;
+}
+.cancel-dialog #content {
+  margin-top: 18px;
+}
+.cancel-dialog dl {
+  margin: 12px 0 0;
+}
+.cancel-dialog dl > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0;
+}
+.cancel-dialog dt {
+  color: var(--mut);
+  flex: none;
+}
+.cancel-dialog dd {
+  overflow-wrap: anywhere;
+  text-align: right;
+  margin: 0;
+}
+.cancel-dialog dl .cancel-amount {
+  border-top: 1px solid var(--line);
+  margin-top: 10px;
+  padding-top: 14px;
+}
+.cancel-dialog .cancel-amount dd {
+  font-size: 19px;
+  font-weight: 650;
+}
+.cancel-dialog p {
+  color: var(--r);
+  margin-top: 12px;
+}
+.cancel-actions {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr;
+  gap: 12px;
+  margin-top: 22px;
+}
+.cancel-actions button {
+  height: 38px;
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+  font-weight: 600;
+}
+.cancel-actions #confirmCancel {
+  color: var(--ink);
+  background: var(--fill);
+}
+
+@media (max-height: 829px) and (min-width: 960px) {
+  #records .tabs {
+    height: 48px;
+  }
+  #entries .ledger-row td {
+    height: 43px;
+  }
+}
+@media (max-width: 1230px) {
+  #records .tabs {
+    height: 49px;
+  }
+}
+@media (min-width: 760px) and (max-width: 1200px) {
+  #ledger {
+    --pad: clamp(6px, 0.74vw, 9px);
+    --digits: 13px;
+    --tx-size: 12px;
+    --meta-size: 12px;
+    font-size: 13px;
+  }
+  #ledger th {
+    font-size: 11.5px;
+  }
+  #ledger th small {
+    font-size: 10.5px;
+  }
+  #ledger th.entry-side {
+    width: 7.5%;
+  }
+  #ledger th.entry-time {
+    width: calc(136px + 2 * var(--pad));
+  }
+  #ledger th.entry-price {
+    width: clamp(85px, 8.25vw, 96px);
+  }
+  #ledger th.entry-state {
+    width: 10.75%;
+  }
+  #ledger th.entry-block {
+    width: 11.5%;
+  }
+  #ledger th.entry-cell {
+    width: max(163px, 15.75vw);
+  }
+  #ledger th.entry-action {
+    width: 8.4%;
+  }
+  #entries .side {
+    padding-inline: 5px;
+    gap: 3px;
+  }
+  #entries .cancel {
+    padding-inline: 10px;
+    font-size: 12px;
+  }
+  #entries .paid {
+    font-size: 11px;
+    padding-inline: 5px;
+  }
+  #entries .point {
+    gap: 1px;
+  }
+  .tx-link {
+    gap: 3px;
+  }
+  .copy-point {
+    width: 23px;
+  }
+}
+@media (min-width: 760px) and (max-width: 979px) {
+  #ledger {
+    --pad: 5px;
+    --digits: 12px;
+    --tx-size: 11.5px;
+    --meta-size: 11.5px;
+  }
+  #ledger th {
+    font-size: 11px;
+  }
+  #ledger th small {
+    font-size: 10px;
+  }
+  #ledger th.entry-side {
+    width: 8.5%;
+  }
+  #ledger th.entry-time {
+    width: 80px;
+  }
+  #ledger .entry-time {
+    padding-right: 1px;
+  }
+  #entries time {
+    max-width: 11ch;
+  }
+  #ledger th.entry-price {
+    width: clamp(76px, 9.3vw, 86px);
+  }
+  #ledger th.entry-state {
+    width: 9%;
+  }
+  #ledger .entry-state {
+    padding-inline: 8px;
+  }
+  #ledger th.entry-block {
+    width: 12%;
+  }
+  #ledger th.entry-cell {
+    width: max(140px, 16.3vw);
+  }
+  #ledger th.entry-action {
+    width: 9.8%;
+  }
+  #ledger .entry-block {
+    padding-right: 0;
+  }
+  #ledger .entry-cell {
+    padding-inline: 4px 0;
+  }
+  #entries .cancel {
+    padding-inline: 7px;
+  }
+  #entries .point .tx-link svg {
+    width: 12px;
+    height: 12px;
+  }
+  .copy-point {
+    width: 22px;
+  }
+}
+@media (max-width: 1020px) {
+  #entries .side {
+    font-size: 12px;
+    padding-inline: 3px;
+  }
+  #entries .show-more {
+    gap: 1px;
+  }
+}
+@media (max-width: 759px) {
+  #records .tabs {
+    margin-inline: 6px;
+    gap: 8px;
+  }
+  #records .tabs nav {
+    gap: 13px;
+  }
+  #records [role='tab'] {
+    gap: 4px;
+    font-size: 14px;
+  }
+  #records .tab-icon {
+    width: 17px;
+    height: 16px;
+  }
+  #filter {
+    font-size: 12px;
+    padding-inline: 7px;
+    gap: 4px;
+  }
+  #ledger {
+    --pad: clamp(5px, 1.6vw, 12px);
+    --digits: 13px;
+    --meta-size: 11.5px;
+    --tx-size: 12px;
+  }
+  #ledger th {
+    font-size: 11px;
+  }
+  #ledger th small {
+    display: block;
+    font-size: 10px;
+    line-height: 1.1;
+    margin-top: 1px;
+  }
+  #ledger th.entry-side,
+  #ledger th.entry-price,
+  #ledger th.entry-size {
+    width: 20%;
+  }
+  #ledger th.entry-action {
+    width: 19%;
+  }
+  #ledger th.entry-left,
+  #ledger th.entry-state {
+    width: 21%;
+  }
+  #ledger .entry-state,
+  #ledger .entry-left {
+    padding-inline: var(--pad);
+    text-align: center;
+  }
+  #ledger .entry-size {
+    padding-right: calc(var(--pad) * 1.45);
+  }
+  #entries .ledger-row td {
+    height: 41px;
+  }
+  #entries .side {
+    padding: 0;
+    background: transparent;
+    gap: 3px;
+  }
+  #entries .show-more {
+    min-height: 40px;
+    gap: 3px;
+  }
+  #entries .meter {
+    --span: 12.5%;
+    height: 6px;
+    width: 88%;
+    max-width: 94px;
+  }
+  #entries .entry-left .meter {
+    margin-top: 4px;
+  }
+  #entries .cancel {
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  #entries .paid {
+    padding-inline: 4px;
+    font-size: 11px;
+    gap: 1px;
+  }
+  #entries .paid svg {
+    width: 11px;
+    height: 11px;
+  }
+  #ledger .entry-meta td {
+    padding: 0 12px;
+    background-color: color-mix(in srgb, var(--tint) 27%, var(--bg));
+  }
+  .record-meta {
+    min-height: 26px;
+  }
+  .record-meta > span {
+    gap: 4px;
+  }
+  .record-meta svg {
+    color: var(--mut);
+    width: 13px;
+    height: 13px;
+  }
+  #ledger .more-row td {
+    padding: 5px 12px;
+  }
+  .cell-body {
+    font-size: 12px;
+  }
+}
+@media (max-width: 600px) {
+  #records {
+    padding-inline: 5px;
+  }
+}
+@media (max-width: 450px) {
+  html[lang='en'] #records [role='tab'] {
+    font-size: 12px;
+  }
+  html[lang='en'] #records .tabs nav {
+    gap: 10px;
+  }
+  #entries .paid {
+    font-size: 10px;
+    letter-spacing: -0.08px;
+  }
+  #filter {
+    font-size: 11px;
+    gap: 3px;
+  }
+}
+@media (max-width: 380px) {
+  #records .tabs {
+    gap: 3px;
+    margin-inline: 3px;
+  }
+  #records .tab-icon,
+  #records #history .tab-icon {
+    width: 14px;
+    height: 14px;
+  }
+  #records .tabs nav {
+    gap: 12px;
+  }
+  html[lang='en'] #records .tabs nav {
+    gap: 7px;
+  }
+  html[lang='en'] #filter .filter-all {
+    display: none;
+  }
+  html[lang='en'] #filter .filter-short {
+    display: inline;
+  }
+  #filter {
+    min-height: 26px;
+    padding: 4px 6px;
+    gap: 2px;
+  }
+  #filter svg {
+    width: 12px;
+    height: 12px;
+  }
+  #ledger {
+    --meta-size: 11px;
+    --tx-size: 11.5px;
+    --pad: 4px;
+    --digits: 12px;
+  }
+  #ledger .entry-meta td,
+  #ledger .more-row td {
+    padding-inline: 6px;
+  }
+  #ledger th.entry-state {
+    font-size: 10.5px;
+  }
+  #entries .side svg,
+  #entries .paid svg {
+    display: none;
+  }
+  #entries .cancel {
+    padding-inline: 7px;
+    font-size: 11.5px;
+  }
+  html[lang='en'] #entries .cancel {
+    padding-inline: 4px;
+    font-size: 11px;
+  }
+}

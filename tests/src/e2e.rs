@@ -2558,3 +2558,136 @@ fn attach_deps_for(
         .apply_skeleton(rpc, skeleton)
         .expect("attach cell deps and header deps");
 }
+
+#[test]
+fn large_xudt_payment_survives_assemble_and_verify() {
+    // 500 CKB at 1.0010 xUDT per CKB, with a 3 per mille fee.
+    const BID: u128 = 500_500_000_000_000_000_000;
+    const NET: u128 = 498_998_500_000_000_000_000;
+    let scenario = Scenario::build().with_terms(100_100_000, 500 * u128::from(CKB), BID);
+    let (rpc, mut skeleton) = finalized(&scenario);
+    assert_eq!(skeleton.outputs.len(), 4);
+    for (index, amount) in [(1, NET), (3, BID - NET)] {
+        let cell = &skeleton.outputs[index];
+        let typ = cell.output.type_().to_opt().expect("xUDT output");
+        assert_eq!(typ.as_slice(), scenario.xudt_type.as_slice());
+        assert_eq!(cell.data, amount.to_le_bytes());
+    }
+    verify(&rpc, skeleton.clone()).expect("large payment must verify");
+
+    // Preserve token conservation and both low 64-bit halves. Only the
+    // orderbook's full-width amount check can reject the altered split.
+    let delta = 1u128 << 64;
+    skeleton.outputs[1].data = (NET - delta).to_le_bytes().to_vec();
+    skeleton.outputs[3].data = (BID - NET + delta).to_le_bytes().to_vec();
+    let err = verify(&rpc, skeleton).expect_err("altered payment must fail");
+    assert_eq!(exit(err), ERROR_BENEFICIARY_AMOUNT_MISMATCH);
+}
+
+/// A partial fill spends both orders but carries only the seller's remainder
+/// forward. Check the actual guest outputs before replaying them in CKB-VM.
+#[test]
+fn partial_fill_preserves_priority_and_verifies_payment_locks() {
+    use crate::fixture::ASK_HEIGHT;
+    use simple_orderbook_policy::{decode_payload_v0, occupied_capacity_shannons};
+
+    let scenario = Scenario::build().with_amounts(2 * u128::from(CKB), BID_AMOUNT);
+    let (rpc, mut tx) = finalized(&scenario);
+    assert_eq!(tx.inputs.len(), 3);
+    for (input, expected) in tx.inputs.iter().zip([
+        &scenario.state_out_point,
+        &scenario.ask.out_point,
+        &scenario.bid.out_point,
+    ]) {
+        assert_eq!(
+            input.input.previous_output().as_slice(),
+            expected.as_slice()
+        );
+    }
+
+    let [state, alice, bob, residual, fee] = tx.outputs.as_slice() else {
+        panic!("expected the recreated state, two payments, a residual and an xUDT fee");
+    };
+    assert_eq!(state.output.lock(), scenario.process_lock);
+    assert_eq!(
+        state.output.type_().to_opt().as_ref(),
+        Some(&scenario.process_type)
+    );
+    assert_eq!(state.data, scenario.state_cell.data);
+    let config = decode_state(&state.data).expect("state");
+    let ask = CidArgs::decode(&scenario.ask.lock_args).expect("ask");
+    let bid = CidArgs::decode(&scenario.bid.lock_args).expect("bid");
+    for (cell, lock) in [
+        (alice, &ask.entry.user_lock),
+        (bob, &bid.entry.user_lock),
+        (fee, &config.xudt_fee_lock),
+    ] {
+        let actual = cell.output.lock();
+        assert_eq!(actual.code_hash().as_slice(), lock.code_hash);
+        assert_eq!(u8::from(actual.hash_type()), lock.hash_type);
+        assert_eq!(actual.args().raw_data().as_ref(), lock.args);
+    }
+    for (cell, amount) in [
+        (alice, BID_AMOUNT * 997 / 1000),
+        (fee, BID_AMOUNT * 3 / 1000),
+    ] {
+        assert_eq!(
+            cell.output.type_().to_opt().as_ref(),
+            Some(&scenario.xudt_type)
+        );
+        assert_eq!(cell.data, amount.to_le_bytes());
+    }
+    for (cell, amount) in [(bob, CKB * 997 / 1000), (residual, CKB)] {
+        assert!(cell.output.type_().to_opt().is_none());
+        assert!(cell.data.is_empty());
+        let occupied =
+            occupied_capacity_shannons(cell.output.lock().args().raw_data().len(), None, 0);
+        assert_eq!(capacity(&cell.output), occupied + amount);
+    }
+    let remainder = CidArgs::decode(&residual.output.lock().args().raw_data()).expect("residual");
+    assert_eq!(remainder.process_type_hash, scenario.process_type_hash);
+    assert_eq!(remainder.entry.user_lock, ask.entry.user_lock);
+    let mut expected = decode_payload_v0(&ask.entry.payload.data).expect("ask payload");
+    expected.order_time = ASK_HEIGHT;
+    expected.residual_seq = 1;
+    assert_eq!(
+        decode_payload_v0(&remainder.entry.payload.data),
+        Ok(expected)
+    );
+
+    let inputs: Vec<_> = tx
+        .inputs
+        .iter()
+        .map(|i| capacity(&i.output.output))
+        .collect();
+    let outputs: Vec<_> = tx.outputs.iter().map(|o| capacity(&o.output)).collect();
+    let paid = inputs.iter().sum::<u64>() - outputs.iter().sum::<u64>();
+    let packed = tx.clone().into_transaction_view().data();
+    let bytes = packed.as_slice().len();
+    assert_eq!(paid, fee_from_tx_molecule_len(bytes as u64));
+    let cycles = verify(&rpc, tx.clone()).expect("partial fill must verify");
+    println!("[e2e] partial fill capacities (shannons): {inputs:?} -> {outputs:?}");
+    println!(
+        "[e2e] state type hash: {:#x}, user args: {:02x?} / {:02x?}",
+        scenario.process_type.calc_script_hash(),
+        ask.entry.user_lock.args,
+        bid.entry.user_lock.args
+    );
+    println!(
+        "[e2e] {bytes} bytes, {paid} shannons, {} cell deps, {} header deps, {cycles} cycles",
+        packed.raw().cell_deps().len(),
+        packed.raw().header_deps().len()
+    );
+
+    // Redirect Bob's payment without changing any amount or serialized size.
+    let wrong_lock = bob
+        .output
+        .lock()
+        .as_builder()
+        .args([0xEEu8].as_slice().pack())
+        .build();
+    tx.outputs[2].output = bob.output.clone().as_builder().lock(wrong_lock).build();
+    let err = verify(&rpc, tx).expect_err("redirected CKB must fail verification");
+    assert_eq!(exit(err), ERROR_BENEFICIARY_AMOUNT_MISMATCH);
+    println!("[e2e] redirected payment rejected with exit {ERROR_BENEFICIARY_AMOUNT_MISMATCH}");
+}

@@ -1,0 +1,249 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="1056" viewBox="0 0 960 1056" role="img" aria-labelledby="pxo-title pxo-desc">
+  <title id="pxo-title">Orderbook on CKB</title>
+  <desc id="pxo-desc">The web client places and reads orders held inside CID Intention Cells. The CID Sequencer calls the Orderbook Process through SSRI to match orders and submits the settlement to CKB. Each Intention selects a State Cell. When the State Cell is spent, CKB-VM runs Verify in the same Process to check settlement.</desc>
+  <defs>
+    <style>
+      .pxo-name{font:700 24px -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;letter-spacing:-.65px}
+      .pxo-sub{font:500 19px -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif}
+      .pxo-tag{font:700 18px Menlo,"Courier New",monospace;letter-spacing:1.6px}
+      .pxo-port{font:800 32px -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;letter-spacing:-.7px}
+      .pxo-copy{font:400 18px -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;fill:#244c40}
+      .pxo-id{font:600 18px Menlo,"Courier New",monospace;fill:#155840;letter-spacing:-.3px}
+      .pxo-pix{shape-rendering:crispEdges}
+    </style>
+    <g id="pxo-star" class="pxo-pix"><path d="M-2 -7H2V-2H7V2H2V7H-2V2H-7V-2H-2Z"/></g>
+    <g id="pxo-cloud" class="pxo-pix" fill="#fcfff3">
+      <path d="M0 16H4V12H12V8H20V4H24V0H44V4H48V12H60V8H72V12H78V16H84V20H0Z"/>
+    </g>
+    <g id="pxo-fir" class="pxo-pix">
+      <path d="M-2-39H2V-32H6V-25H10V-20H6V-16H10V-12H14V-6H3V0H-3V-6H-14V-12H-10V-16H-6V-20H-10V-25H-6V-32H-2Z"/>
+    </g>
+    <g id="pxo-grass" class="pxo-pix">
+      <path fill="#448960" d="M0-8H4V-4H8V0H0ZM12-12H16V-8H12V0H8V-8H12ZM20-4H24V0H20Z"/>
+    </g>
+    <g id="pxo-crystal" class="pxo-pix">
+      <path fill="#215751" d="M0 0V-16H5V-22H10V-16H14V-29H19V-34H24V-40H30V-34H35V-8H40V-17H45V-22H50V-16H55V0Z"/>
+      <path fill="#398674" d="M5-22H10V-6H5ZM19-34H24V-40H29V-14H24V-8H19ZM40-16H45V-22H50V-8H45V-3H40Z"/>
+      <path fill="#77c9a5" d="M24-40H29V-35H24ZM19-34H24V-30H19ZM45-22H50V-17H45Z"/>
+    </g>
+    <g id="pxo-sprout" class="pxo-pix">
+      <path fill="#0b503f" d="M6 19H9V20H6ZM12 19H15V20H12ZM8 4V3H6V2H5V0H9V1H10V3H11V2H12V1H13V0H17V2H16V3H15V4H12V6H15V7H16V8H17V10H18V15H17V17H16V18H15V19H6V18H5V17H3V16H2V14H3V13H4V10H5V8H6V7H7V6H10V4Z"/>
+      <path fill="#50d176" d="M6 1H9V2H10V3H7V2H6ZM13 1H16V2H15V3H12V2H13ZM7 7H15V8H16V10H17V15H16V17H15V18H6V17H5V16H3V14H5V10H6V8H7Z"/>
+      <path fill="#ceff5a" d="M8 7H15V8H16V10H17V15H16V16H15V17H8V16H7V15H6V10H7V8H8ZM13 1H16V2H13ZM3 14H5V16H3Z"/>
+      <path fill="#f8ffee" d="M8 8H11V9H9V10H8Z"/>
+      <path fill="#10392b" d="M12 10H13V13H12ZM15 10H16V13H15ZM13 14H15V15H13Z"/>
+      <path fill="#ff9163" d="M10 13H12V14H10ZM16 13H17V14H16Z"/>
+    </g>
+    <g id="pxo-screen" class="pxo-pix">
+      <path fill="#113c32" d="M10 0H93V5H98V10H103V70H98V75H62V85H77V90H82V95H21V90H26V85H41V75H5V70H0V10H5V5H10Z"/>
+      <path fill="#85cda5" d="M5 10H10V5H93V10H98V70H5ZM46 75H57V85H46ZM26 90H77V95H26Z"/>
+      <path fill="#ebfaca" d="M5 10H10V5H88V10H93V65H5Z"/>
+      <path fill="#153c38" d="M15 13H83V17H87V55H11V17H15Z"/>
+      <path fill="#377463" d="M15 21H83V50H15Z"/>
+      <path fill="#76eda0" d="M15 28H26V33H33V38H38V43H44V50H15Z"/>
+      <path fill="#ff9c68" d="M52 45H58V40H66V34H72V29H77V25H83V50H52Z"/>
+      <path fill="#1b6647" d="M13 59H27V62H13ZM74 59H78V62H74ZM81 59H85V62H81Z"/>
+      <path fill="#e6ffe9" d="M17 17H31V20H17Z"/>
+    </g>
+    <g id="pxo-sequencer" class="pxo-pix">
+      <path fill="#103d34" d="M16 22H80V28H89V36H94V42H99V78H94V84H5V78H0V42H5V36H10V28H16Z"/>
+      <path fill="#de812f" d="M5 43H94V78H5Z"/>
+      <path fill="#ffd85a" d="M10 38H89V44H94V70H5V44H10Z"/>
+      <path fill="#ffeda0" d="M12 32H86V38H90V45H8V38H12Z"/>
+      <path fill="#16463d" d="M15 39H84V44H15ZM13 54H86V69H13Z"/>
+      <path fill="#327d60" d="M18 58H80V65H18Z"/>
+      <path fill="#aef95e" d="M19 58H31V65H19ZM37 58H49V65H37ZM55 58H67V65H55Z"/>
+      <path fill="#113b32" d="M21 42V19H27V11H34V3H39V-2H72V3H79V18H72V27H68V42Z"/>
+      <path fill="#9cd8a8" d="M39 3H71V7H74V18H68V11H39ZM32 15H64V19H32Z"/>
+      <path fill="#fffbde" d="M26 24H62V42H26Z"/>
+      <path fill="#49997a" d="M31 28H55V32H31ZM31 35H46V38H31Z"/>
+      <path fill="#12392e" d="M-8 78H107V84H112V93H107V98H-8V93H-13V84H-8Z"/>
+      <path fill="#80ae91" d="M-7 84H106V93H-7Z"/>
+      <path fill="#295f4d" d="M-1 85H6V92H-1ZM24 85H31V92H24ZM47 85H54V92H47ZM70 85H77V92H70ZM93 85H100V92H93Z"/>
+    </g>
+    <g id="pxo-state" class="pxo-pix">
+      <path fill="#081f22" d="M8 0H70V5H76V11H81V65H76V71H5V65H0V5H8Z"/>
+      <path fill="#509880" d="M5 5H70V11H76V65H5Z"/>
+      <path fill="#80daae" d="M5 5H65V11H70V61H5Z"/>
+      <path fill="#cbffbc" d="M5 5H65V10H10V58H5Z"/>
+      <path fill="#174b41" d="M16 16H60V52H16Z"/>
+      <path fill="#95ffd0" d="M21 25H55V28H21ZM21 39H55V42H21Z"/>
+      <path fill="#ceff5c" d="M26 21H34V32H26ZM41 35H49V46H41Z"/>
+      <path fill="#45b47f" d="M23 57H52V61H23Z"/>
+    </g>
+  </defs>
+
+  <g class="pxo-pix">
+    <path fill="#e7faf0" d="M0 0H960V640H0Z"/>
+    <use xlink:href="#pxo-cloud" transform="translate(254 58) scale(1.25)"/>
+    <use xlink:href="#pxo-cloud" transform="translate(537 38) scale(.8)"/>
+    <use xlink:href="#pxo-cloud" transform="translate(15 129) scale(.7)"/>
+    <path fill="#c9ecd3" d="M0 246H24V237H58V245H76V253H92V262H117V277H208V270H237V263H284V256H312V245H360V254H382V262H404V273H531V267H609V255H650V299H0Z"/>
+    <path fill="#a8deb6" d="M0 264H52V272H73V282H116V287H207V280H260V276H305V267H333V276H367V281H423V287H546V279H568V273H611V268H662V301H0Z"/>
+    <g fill="#76bf93">
+      <use xlink:href="#pxo-fir" transform="translate(35 292) scale(1.25)"/>
+      <use xlink:href="#pxo-fir" transform="translate(70 292) scale(.8)"/>
+      <use xlink:href="#pxo-fir" transform="translate(327 292) scale(1.2)"/>
+      <use xlink:href="#pxo-fir" transform="translate(354 292) scale(.7)"/>
+      <use xlink:href="#pxo-fir" transform="translate(627 292) scale(1.3)"/>
+    </g>
+    <path fill="#133830" d="M0 292H960V640H0Z"/>
+    <path fill="#6cbe78" d="M0 285H960V300H0Z"/>
+    <path fill="#bdf26c" d="M0 285H960V291H0Z"/>
+    <path fill="#408961" d="M0 298H960V307H935V313H889V307H596V311H542V306H475V312H458V306H363V313H315V307H244V312H216V307H126V310H64V305H0Z"/>
+    <path fill="#26583e" d="M0 307H64V313H109V319H67V325H18V330H0ZM197 313H258V319H242V326H221V321H197ZM341 313H379V321H341ZM520 313H576V320H542V325H520Z"/>
+    <use xlink:href="#pxo-grass" x="80" y="285"/>
+    <use xlink:href="#pxo-grass" x="371" y="285"/>
+    <use xlink:href="#pxo-grass" x="545" y="285"/>
+    <path fill="#0d2c29" d="M0 622H43V616H160V624H247V615H326V606H378V598H424V590H474V601H520V611H566V601H640V597H960V640H0Z"/>
+    <use xlink:href="#pxo-crystal" transform="translate(344 607) scale(.8)"/>
+    <use xlink:href="#pxo-crystal" x="569" y="605"/>
+    <use xlink:href="#pxo-crystal" transform="translate(530 613) scale(.6)"/>
+    <path fill="#6bbfa4" d="M317 394h4v4h-4zM57 357h4v4h-4zM291 543h5v5h-5zM492 568h5v5h-5zM255 369h4v4h-4zM593 533h5v5h-5zM378 561h3v3h-3z"/>
+    <use xlink:href="#pxo-star" x="304" y="561" fill="#ffdc73"/>
+    <use xlink:href="#pxo-star" x="524" y="376" fill="#77c9a5"/>
+    <use xlink:href="#pxo-star" x="33" y="391" fill="#77c9a5"/>
+    <use xlink:href="#pxo-star" x="248" y="102" fill="#5bb88a"/>
+    <use xlink:href="#pxo-star" x="361" y="128" fill="#ffb553"/>
+  </g>
+
+  <g class="pxo-pix">
+    <path fill="#1d905a" d="M39 32H57V50H39Z"/>
+    <path fill="#cdff5e" d="M43 36H53V46H43Z"/>
+    <path fill="#73dab1" d="M39 575H57V593H39Z"/>
+    <path fill="#153f36" d="M43 579H53V589H43Z"/>
+  </g>
+  <text x="70" y="48" class="pxo-tag" fill="#19614b">OFF-CHAIN</text>
+  <text x="70" y="591" class="pxo-tag" fill="#b1efd4">ON-CHAIN · CKB</text>
+
+  <!-- The two off-chain applications have independent access to CKB. -->
+  <g class="pxo-pix">
+    <path fill="#b8e4cb" d="M84 169H243V176H84ZM373 169H503V176H373Z"/>
+    <use xlink:href="#pxo-screen" x="88" y="78"/>
+    <use xlink:href="#pxo-sprout" transform="translate(161 94) scale(4)"/>
+    <use xlink:href="#pxo-sequencer" x="387" y="75"/>
+    <path fill="#154c3c" d="M152 232H156V287H152ZM152 232V236H148V240H144V244H140V240H144V236H148V232ZM156 232H160V236H164V240H168V244H164V240H160V236H156ZM435 232H439V286H435Z"/>
+    <path fill="#a2efbf" d="M152 307H156V379H152ZM152 379H148V375H144V371H140V367H144V371H148V375H152ZM156 379V375H160V371H164V367H168V371H164V375H160V379Z"/>
+    <path fill="#154c3c" d="M435 285H431V281H427V277H423V273H427V277H431V281H435ZM439 285V281H443V277H447V273H451V277H447V281H443V285Z"/>
+    <path fill="#247053" d="M515 144H628V148H515ZM628 144H624V140H620V136H616V132H620V136H624V140H628ZM628 148V152H624V156H620V160H616V156H620V152H624V148ZM515 169H628V173H515ZM515 169V165H519V161H523V157H527V161H523V165H519V169ZM515 173H519V177H523V181H527V185H523V181H519V177H515Z"/>
+  </g>
+  <g class="pxo-name" text-anchor="middle" fill="#133e34">
+    <text x="154" y="211">Orderbook Web</text>
+    <text x="437" y="211">CID Sequencer</text>
+  </g>
+  <g class="pxo-sub" fill="#19563f">
+    <text x="172" y="260">Read &amp; place</text>
+    <text x="454" y="260">Submit to CKB</text>
+    <text x="572" y="124" text-anchor="middle">Call SSRI</text>
+  </g>
+
+  <!-- One Cell envelopes the order. -->
+  <g class="pxo-pix">
+    <path fill="#061e1c" d="M49 393H258V399H264V532H258V538H49V532H43V399H49Z"/>
+    <path fill="#c58837" d="M49 393H258V399H264V524H258V530H49V524H43V399H49Z"/>
+    <path fill="#ffda67" d="M49 393H258V399H264V515H258V521H49V515H43V399H49Z"/>
+    <path fill="#fff4ae" d="M49 393H258V398H49ZM43 399H48V515H43Z"/>
+    <path fill="#795630" d="M61 444H246V502H61Z"/>
+    <path fill="#13674c" d="M65 448H242V498H65Z"/>
+    <path fill="#81f3a7" d="M65 453H242V498H65Z"/>
+    <path fill="#195540" d="M92 462H108V466H112V487H92Z"/>
+    <path fill="#efffce" d="M96 466H104V470H108V483H96Z"/>
+    <path fill="#378662" d="M97 472H105V475H97ZM97 478H102V480H97Z"/>
+    <path fill="#b78a42" d="M57 509H63V515H57ZM244 509H250V515H244Z"/>
+    <use xlink:href="#pxo-state" x="397" y="390"/>
+    <path fill="#83cfa9" d="M280 457H377V461H280ZM377 457H373V453H369V449H365V445H369V449H373V453H377ZM377 461V465H373V469H369V473H365V469H369V465H373V461ZM509 457H628V461H509ZM628 457H624V453H620V449H616V445H620V449H624V453H628ZM628 461V465H624V469H620V473H616V469H620V465H624V461Z"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="154" y="428" class="pxo-name" style="font-size:22px" fill="#49371c">CID Intention Cell</text>
+    <text x="165" y="483" class="pxo-name" fill="#0e4334">Order</text>
+    <text x="437" y="497" class="pxo-name" fill="#f5fff0">State Cell</text>
+    <text x="437" y="525" class="pxo-sub" fill="#b4deca">Market config</text>
+    <text x="328" y="437" class="pxo-sub" fill="#b4deca">Selects</text>
+    <text x="568" y="437" class="pxo-sub" fill="#b4deca">On spend</text>
+  </g>
+
+  <!-- Two entry points in one Orderbook Process cartridge. -->
+  <g class="pxo-pix">
+    <path fill="#061d1a" d="M658 32H894V38H906V50H912V595H906V606H894V612H658V606H646V595H640V50H646V38H658Z"/>
+    <path fill="#0a4737" d="M657 32H895V38H906V50H912V585H906V596H895V602H657V596H646V585H640V50H646V38H657Z"/>
+    <path fill="#31785a" d="M660 37H891V42H901V52H906V580H901V590H891V595H660V590H651V580H646V52H651V42H660Z"/>
+    <path fill="#124e3d" d="M660 42H891V47H901V580H896V586H656V580H651V47H660Z"/>
+    <path fill="#d9facb" d="M663 96H889V101H894V268H889V273H663V268H658V101H663Z"/>
+    <path fill="#0d302e" d="M663 348H889V353H894V545H889V550H663V545H658V353H663Z"/>
+    <path fill="#0a342c" d="M664 290H888V324H664Z"/>
+    <path fill="#558a70" d="M672 295H880V318H672Z"/>
+    <path fill="#12392f" d="M679 295H685V318H679ZM699 295H705V318H699ZM719 295H725V318H719ZM739 295H745V318H739ZM759 295H765V318H759ZM779 295H785V318H779ZM799 295H805V318H799ZM819 295H825V318H819ZM839 295H845V318H839ZM859 295H865V318H859Z"/>
+    <path fill="#d3ff60" d="M687 298H696V308H687ZM707 298H716V308H707ZM727 298H736V308H727ZM747 298H756V308H747ZM767 298H776V308H767ZM787 298H796V308H787ZM807 298H816V308H807ZM827 298H836V308H827ZM847 298H856V308H847ZM867 298H876V308H867Z"/>
+    <path fill="#194938" d="M747 126H783V118H791V126H799V134H807V142H799V150H791V158H783V150H747V142H739V134H747Z"/>
+    <path fill="#72cf81" d="M747 134H791V130H795V134H799V142H795V146H791V142H747Z"/>
+    <path fill="#194938" d="M803 154H767V146H759V154H751V162H743V170H751V178H759V186H767V178H803V170H811V162H803Z"/>
+    <path fill="#ffd565" d="M803 162H763V158H759V162H755V170H759V174H763V170H803Z"/>
+    <path fill="#72dda5" d="M770 372H782V377H795V382H810V413H805V425H799V431H792V437H784V442H768V437H760V431H753V425H747V413H742V382H757V377H770Z"/>
+    <path fill="#195745" d="M770 380H782V385H798V390H803V410H798V422H791V429H782V434H770V429H761V422H754V410H749V390H754V385H770Z"/>
+    <path fill="#ceff5d" d="M758 402H765V409H772V415H777V407H783V401H789V395H796V404H791V410H785V416H779V423H769V417H764V411H758Z"/>
+    <path fill="#7aa38a" d="M663 566H671V574H663ZM881 566H889V574H881Z"/>
+    <path fill="#b3df72" d="M754 564H798V568H794V572H790V576H762V572H758V568H754Z"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="776" y="76" class="pxo-name" style="font-size:22px" fill="#f0ffdf">Orderbook Process</text>
+    <text x="776" y="223" class="pxo-port" fill="#153f31">SSRI</text>
+    <text x="776" y="253" class="pxo-sub" fill="#1f6446">Propose a fill or skip</text>
+    <text x="776" y="483" class="pxo-port" fill="#cbff62">Verify</text>
+    <text x="776" y="518" class="pxo-sub" fill="#caebd5">CKB-VM checks fills</text>
+  </g>
+
+  <!-- Compact reference for the objects in the landscape. -->
+  <path fill="#f7fbee" d="M0 640H960V1056H0Z"/>
+  <path stroke="#ccdfca" stroke-width="2" d="M480 669V943"/>
+  <g id="pxo-cell-notes">
+    <g class="pxo-pix" transform="translate(40 666)">
+      <path fill="#173f35" d="M3 0H28V3H31V23H28V26H3V23H0V3H3Z"/>
+      <path fill="#ffda67" d="M3 3H28V23H3Z"/>
+      <path fill="#175f45" d="M6 10H25V20H6Z"/>
+      <path fill="#81f3a7" d="M9 13H22V17H9Z"/>
+    </g>
+    <text x="84" y="687" class="pxo-name" fill="#133e34">CID Intention Cell</text>
+    <text x="40" y="718" class="pxo-copy">
+      <tspan x="40">Each Cell locks CKB or xUDT. Payouts and</tspan>
+      <tspan x="40" dy="24">refunds go to <tspan class="pxo-id">user_lock</tspan>. The Order payload</tspan>
+      <tspan x="40" dy="24">(<tspan class="pxo-id">PayloadV0</tspan>) sets the target asset, limit price,</tspan>
+      <tspan x="40" dy="24">slippage, order time and residual sequence.</tspan>
+    </text>
+    <use xlink:href="#pxo-state" transform="translate(40 816) scale(.38)"/>
+    <text x="84" y="838" class="pxo-name" fill="#133e34">State Cell</text>
+    <text x="40" y="869" class="pxo-copy">
+      <tspan x="40"><tspan class="pxo-id">process_type_hash</tspan> selects this Cell by its</tspan>
+      <tspan x="40" dy="24"><tspan class="pxo-id">TYPE_ID</tspan> script hash. State stores trading pairs,</tspan>
+      <tspan x="40" dy="24">fees and timeout. Its <tspan class="pxo-id">lock.code_hash</tspan></tspan>
+      <tspan x="40" dy="24">points to the Orderbook Process code.</tspan>
+    </text>
+  </g>
+  <g id="pxo-host-notes">
+    <use xlink:href="#pxo-screen" transform="translate(514 665) scale(.30)"/>
+    <text x="558" y="687" class="pxo-name" fill="#133e34">Orderbook Web</text>
+    <text x="514" y="718" class="pxo-copy">
+      <tspan x="514">The indexer and node RPC supply live orders</tspan>
+      <tspan x="514" dy="24">for depth and confirmed fills for history.</tspan>
+      <tspan x="514" dy="24">Traders sign orders with a wallet and cancel</tspan>
+      <tspan x="514" dy="24">open orders through refunds.</tspan>
+    </text>
+    <use xlink:href="#pxo-sequencer" transform="translate(516 815) scale(.27)"/>
+    <text x="558" y="838" class="pxo-name" fill="#133e34">CID Sequencer</text>
+    <text x="514" y="869" class="pxo-copy">
+      <tspan x="514">SSRI receives orders and heights, reads State</tspan>
+      <tspan x="514" dy="24">and matches by price and time. For each</tspan>
+      <tspan x="514" dy="24">proposal, the Sequencer adds dependencies,</tspan>
+      <tspan x="514" dy="24">sets the miner fee and submits the transaction.</tspan>
+    </text>
+  </g>
+  <g id="pxo-settlement-notes">
+    <path fill="#d7f5c8" d="M0 965H960V1056H0Z"/>
+    <path fill="#1c7654" d="M0 965H8V1056H0Z"/>
+    <text x="40" y="1006" class="pxo-name" fill="#0f4835">Atomic<tspan x="40" dy="25">settlement</tspan></text>
+    <text x="204" y="993" class="pxo-copy">
+      <tspan x="204">Verify checks every output using the same rules as SSRI. CKB commits payouts,</tspan>
+      <tspan x="204" dy="24">fees, residual orders and one replacement State Cell together. Its <tspan class="pxo-id">TYPE_ID</tspan>, lock</tspan>
+      <tspan x="204" dy="24">and data stay the same. Its capacity can change.</tspan>
+    </text>
+  </g>
+</svg>

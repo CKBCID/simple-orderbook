@@ -236,7 +236,12 @@ impl Scenario {
     }
 
     /// Same scenario with custom CKB ask and xUDT bid amounts.
-    pub fn with_amounts(mut self, ask_amount: u128, bid_amount: u128) -> Self {
+    pub fn with_amounts(self, ask_amount: u128, bid_amount: u128) -> Self {
+        self.with_terms(PRICE, ask_amount, bid_amount)
+    }
+
+    /// Choose a common limit price and fund both orders in minimum units.
+    pub fn with_terms(mut self, price: u128, ask_amount: u128, bid_amount: u128) -> Self {
         let always_success = always_success_script(Vec::new());
         let cid_code_hash: [u8; 32] = always_success.code_hash().unpack();
         let cid_hash_type: u8 = always_success.hash_type().into();
@@ -249,7 +254,7 @@ impl Scenario {
             PayloadV0 {
                 version: 0,
                 target: TargetAsset::Xudt(self.xudt_type_hash),
-                price: PRICE,
+                price,
                 slippage_bps: 10_000,
                 residual_seq: 0,
                 order_time: 0,
@@ -266,7 +271,7 @@ impl Scenario {
             PayloadV0 {
                 version: 0,
                 target: TargetAsset::Ckb,
-                price: PRICE,
+                price,
                 slippage_bps: 10_000,
                 residual_seq: 0,
                 order_time: 0,
