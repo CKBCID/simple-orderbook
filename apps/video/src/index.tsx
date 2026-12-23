@@ -4,6 +4,7 @@ import {
   Composition,
   registerRoot,
   Sequence,
+  Still,
   staticFile,
   useCurrentFrame,
 } from 'remotion'
@@ -31,6 +32,7 @@ import { Sources, Sign, Propose } from './orders'
 import { Replacements, Verifier } from './settlement'
 import { Market } from './market'
 import { Workshop } from './workshop'
+import { Cover } from './Cover'
 
 function Guide({ t }: { t: number }) {
   // Keep the sprout on the ground and clear of the order's path.
@@ -192,13 +194,16 @@ function Film() {
   )
 }
 const Root = () => (
-  <Composition
-    id="OrderbookCID"
-    component={Film}
-    durationInFrames={frames}
-    fps={fps}
-    width={1920}
-    height={1080}
-  />
+  <>
+    <Composition
+      id="OrderbookCID"
+      component={Film}
+      durationInFrames={frames}
+      fps={fps}
+      width={1920}
+      height={1080}
+    />
+    <Still id="OrderbookCover" component={Cover} width={1920} height={864} />
+  </>
 )
 registerRoot(Root)

@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "studio": "remotion studio src/index.tsx",
-    "render": "remotion render src/index.tsx OrderbookCID ../../docs/orderbook-cid.mp4",
+    "cover": "remotion still src/index.tsx OrderbookCover ../../docs/orderbook-cid-cover.png",
+    "render": "remotion render src/index.tsx OrderbookCID out/orderbook-cid.mp4",
     "finish": "node finish.mjs",
     "typecheck": "tsc --noEmit",
     "capture": "node capture.mjs"

@@ -4,13 +4,15 @@ A CKB / xUDT limit order book built with [Common Intention Dispatch (CID)](https
 A trader signs once to place an order. The order can then fill across multiple
 transactions while keeping its limit price and priority.
 
-[Watch the animation](docs/orderbook-cid.mp4?raw=true) · [Run the web demo](#web-app) · [Replay a partial fill](#a-partial-fill-in-numbers) · [Build the contract](#rust-build-and-tests)
+[Run the web demo](#web-app) · [Replay a partial fill](#a-partial-fill-in-numbers) · [Build the contract](#rust-build-and-tests)
 
 ## Orderbook × CID animation
 
-Follow Sprout through a trade in **2 minutes 10 seconds** with English
-narration and subtitles in [Chinese](apps/video/subtitles/orderbook-cid.zh.srt)
-and [English](apps/video/subtitles/orderbook-cid.en.srt).
+[![Watch Orderbook × CID on Google Drive. Sprout follows a trade from order placement to settlement on CKB. Duration 2 minutes 10 seconds.](docs/orderbook-cid-cover.png)][film]
+
+[Watch on Google Drive][film] · English narration with [Chinese](apps/video/subtitles/orderbook-cid.zh.srt) and [English](apps/video/subtitles/orderbook-cid.en.srt) subtitles
+
+[film]: https://drive.google.com/file/d/1P1Onurhi3_8glFrEj7GZZ4shd3QV-Elp/view?usp=drivesdk
 
 | Chapter | What happens |
 |---|---|
@@ -80,7 +82,7 @@ pnpm dev
 ```
 
 Open the URL printed by Vite. Run `pnpm check:web` for tests and a production
-build, or [watch the trading demo](docs/orderbook-demo.mp4?raw=true).
+build, or [preview the trading UI](apps/web/README.md).
 The [adapter guide](apps/web/README.md#connecting-a-data-source) explains
 how a live implementation would supply orders, balances and trade history.
 

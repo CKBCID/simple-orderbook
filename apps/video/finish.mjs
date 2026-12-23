@@ -1,7 +1,7 @@
 // Add seekable chapters and master the original narration without re-encoding
 // the picture. Repeated runs always mix from the uncompressed WAV.
 import { execFileSync } from 'node:child_process'
-import { readFileSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const local = (name) => fileURLToPath(new URL(name, import.meta.url))
@@ -10,8 +10,8 @@ const fps = 30
 const last = cues.at(-1)
 const frames = last.start + last.frames
 const cut = cues.find((cue) => cue.scene === 'wide').start
-const source = process.argv[2] ?? local('../../docs/orderbook-cid.mp4')
-const output = local('../../docs/orderbook-cid.mp4')
+const output = local('out/orderbook-cid.mp4')
+const source = process.argv[2] ?? output
 const temp = output + '.' + process.pid + '.mp4'
 const probe = execFileSync('ffprobe', [
   '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=nb_frames,r_frame_rate', '-of', 'json', source,
@@ -32,6 +32,7 @@ const metadata = [
   chapter(cut, frames, 'Developer view | Building with CID'),
   '',
 ].join('\n')
+mkdirSync(local('out'), { recursive: true })
 execFileSync('ffmpeg', [
   '-loglevel', 'error', '-n', '-i', source, '-i', local('public/narration.wav'),
   '-f', 'ffmetadata', '-i', 'pipe:0', '-map', '0:v:0', '-map', '1:a:0',

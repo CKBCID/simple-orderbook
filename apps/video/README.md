@@ -1,7 +1,12 @@
 # Orderbook × CID
 
-[Watch the animation](../../docs/orderbook-cid.mp4?raw=true) as Sprout follows Alice's
-order, then zooms out to show how developers build the market with CID.
+[![Watch Orderbook × CID on Google Drive (2:10)](../../docs/orderbook-cid-cover.png)][film]
+
+[Watch on Google Drive][film]
+
+[film]: https://drive.google.com/file/d/1P1Onurhi3_8glFrEj7GZZ4shd3QV-Elp/view?usp=drivesdk
+
+Sprout follows Alice's order, then zooms out to show how developers build the market with CID.
 The video runs for 130.5 seconds with English narration and both subtitle
 lines burned into the picture. Editable subtitles are available in
 [Chinese](subtitles/orderbook-cid.zh.srt) and [English](subtitles/orderbook-cid.en.srt).
@@ -39,14 +44,20 @@ pnpm video:render
 
 Studio and the renderer use the saved [transaction data](src/trace.json),
 [cue sheet](src/cues.json) and [audio mix](public/narration.wav).
-The render command replaces `docs/orderbook-cid.mp4` with a new H.264
-video including both subtitle lines.
+The render command writes an H.264 video with both subtitle lines to
+`apps/video/out/orderbook-cid.mp4`. Git ignores the output directory.
 Set `CHROME_PATH` to use a particular Chromium executable.
+
+Run `pnpm --filter @simple-orderbook/video cover` to regenerate the
+[README cover](../../docs/orderbook-cid-cover.png) from the
+[`OrderbookCover` still](src/Cover.tsx). It uses the film's artwork and cue timing.
 
 For the release version, run `pnpm --filter @simple-orderbook/video finish`
 after rendering. This optional step uses FFmpeg and ffprobe to add chapter
 markers for the two perspectives and set the voice level from the original
-WAV. It preserves the video frames and replaces the MP4 in place.
+WAV. It preserves the video frames and replaces the local MP4 in place.
+To publish a new cut, upload it as a new version of the [Google Drive video][film]
+so the links in both READMEs keep working.
 
 ## Replay the partial fill
 
