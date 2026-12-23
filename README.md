@@ -4,7 +4,7 @@ A CKB / xUDT limit order book built with [Common Intention Dispatch (CID)](https
 A trader signs once to place an order. The order can then fill across multiple
 transactions while keeping its limit price and priority.
 
-[Run the web demo](#web-app) · [Replay a partial fill](#a-partial-fill-in-numbers) · [Build the contract](#rust-build-and-tests)
+[Watch the animation][film] · [Run the web demo](#web-app) · [Replay a partial fill](#a-partial-fill-in-numbers) · [Build the contract](#rust-build-and-tests)
 
 ## Orderbook × CID animation
 
