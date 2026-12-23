@@ -1,28 +1,113 @@
-# simple-orderbook
+# Simple Orderbook
 
-CID Process for a CKB ↔ xUDT orderbook. Spec: Notion「CID Orderbook 开发细节 Spec（grill）」.
+A CKB / xUDT limit order book built with [Common Intention Dispatch (CID)](https://github.com/CKBCID/ckb-common-intention-dispatcher).
+A trader signs once to place an order. The order can then fill across multiple
+transactions while keeping its limit price and priority.
 
-## Layout
+[Watch the animation](docs/orderbook-cid.mp4?raw=true) · [Run the web demo](#web-app) · [Replay a partial fill](#a-partial-fill-in-numbers) · [Build the contract](#rust-build-and-tests)
 
-| Path | Role |
-|------|------|
-| `crates/simple-orderbook-policy/` | Payload v0, state cell, fixed-point price (10^8), matching, fees |
-| `contracts/simple_orderbook/` | RISC-V Process lock + SSRI (`new_context` / `batch` / `handle` / `assemble` / `init_state`) |
+## Orderbook × CID animation
 
-## Grill highlights (2026-12-17)
+Follow Sprout through a trade in **2 minutes 10 seconds** with English
+narration and subtitles in [Chinese](apps/video/subtitles/orderbook-cid.zh.srt)
+and [English](apps/video/subtitles/orderbook-cid.en.srt).
 
-- Trading pair: state cell lists `[base, quote]` type hashes (CKB = zeros).
-- Price: 1 base display = `price / 10^8` quote display; CKB 8 decimals, xUDT 18.
-- Slippage on **net** receipt after fees; zero-delivery bump to ≥1 min unit.
-- Partial fills with residual sequence; residual `order_time` verified on-chain.
-- `handle` argv: context, then Intention list (each Intention includes confirmation height).
+| Chapter | What happens |
+|---|---|
+| **00:00 · Trader** | Alice offers 2 CKB. Bob buys 1 CKB. At 00:38, watch three input Cells give way to five new Cells, including Alice’s remaining order. |
+| **01:04 · Developer** | Ten open orders form a depth chart. A new bid arrives. Follow a batch from the CID Sequencer through the Orderbook Process to verification and settlement on CKB. |
 
-## Build / test
+The first trade uses an [offline contract test](tests/src/e2e.rs). The larger
+market and second buyer illustrate how the design scales to multiple orders.
+See the [animation project](apps/video/README.md) for the full timeline and render commands.
 
-```bash
-cargo test -p simple-orderbook-policy
-make -C contracts/simple_orderbook prepare
-make -C contracts/simple_orderbook build
+## How Orderbook fits into CID and CKB
+
+[![Orderbook Web and the CID Sequencer above CKB. An Intention Cell contains an order and selects the State Cell. The Process proposes settlement off-chain and verifies it on-chain.](docs/cid-orderbook-architecture.svg)](docs/cid-orderbook-architecture.svg)
+
+1. **Place an order.** Each order is a CID **Intention Cell** on CKB. The Cell
+   holds the offered funds. Its lock arguments contain the order terms,
+   payout destination and the identity of the selected **State Cell**.
+2. **Read the market.** The app groups all valid open orders for the pair by
+   price and sums their remaining sizes to draw depth. The **CID Sequencer**
+   reads individual Intentions and passes up to four per batch to the Process.
+3. **Propose a fill.** The Sequencer calls the Orderbook **Process** off-chain
+   through [SSRI](contracts/simple_orderbook/src/ssri.rs). The Process reads
+   the State Cell’s pair and fee settings, applies price and time priority
+   within the batch and builds a settlement for the Sequencer to submit.
+4. **Settle on CKB.** The CID lock checks the selected State identity in
+   both inputs and outputs. Spending the State Cell runs the same Process’s
+   [Verify](contracts/simple_orderbook/src/verify.rs) entry point. It
+   recomputes the trade and checks every output before CKB commits the transaction.
+
+The State Cell stores market configuration. The live Intention Cells form
+the book. Read the [settlement guide](docs/settlement.md) for the order
+format, residual checks, fee policy and refund paths.
+
+## A partial fill in numbers
+
+Alice offers **2 CKB** at 1.00 xUDT per CKB. Bob bids **1 xUDT** at the
+same price. With a 0.3% trading fee and enough capacity for the xUDT fee
+Cell, one transaction spends both orders and the State Cell.
+
+| New Cell | Result |
+|---|---|
+| State | Same identity and configuration. Capacity accounts for the 0.003 CKB trading fee, Cell storage and miner fee. |
+| Alice’s payment | 0.997 xUDT to Alice’s lock |
+| Bob’s payment | 0.997 CKB to Bob’s lock, above occupied capacity |
+| Alice’s remaining order | 1 CKB at 1.00, with a new OutPoint and the original priority height |
+| Token fee | 0.003 xUDT to the configured fee lock |
+
+After [building the contract](#rust-build-and-tests), replay this transaction
+and verify that redirecting Bob’s payment fails.
+
+```sh
+cargo test --locked -p simple-orderbook-tests partial_fill_preserves_priority_and_verifies_payment_locks -- --nocapture
 ```
 
-Do not deploy unless asked. On-chain tests are testnet only.
+## Web app
+
+The [web demo](apps/web/README.md) runs in memory with sample orders and
+fills. You can inspect Cells, preview a limit order, place it and cancel it.
+Reload to reset the session. The demo does not run a matching engine, sign
+transactions or connect to a CKB node.
+
+Use Node.js 22.13+ and pnpm 10.15.1 at the repository root.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+Open the URL printed by Vite. Run `pnpm check:web` for tests and a production
+build, or [watch the trading demo](docs/orderbook-demo.mp4?raw=true).
+The [adapter guide](apps/web/README.md#connecting-a-data-source) explains
+how a live implementation would supply orders, balances and trade history.
+
+## Rust build and tests
+
+Use stable Rust and Clang 16 or newer with RISC-V support. The policy
+tests run on the host. Build the guest before running the end-to-end suite.
+
+```sh
+cargo test --locked -p simple-orderbook-policy
+make -C contracts/simple_orderbook prepare
+make -C contracts/simple_orderbook build CARGO_ARGS=--locked
+cargo test --locked -p simple-orderbook-tests
+```
+
+The offline suite runs the Orderbook Process and the real xUDT script in
+CKB-VM. The [fixture](tests/src/fixture.rs) uses an always-success stand-in
+for the CID lock. The [dispatcher project](https://github.com/CKBCID/ckb-common-intention-dispatcher)
+tests the CID lock separately. These commands do not deploy contracts or
+broadcast transactions. Use testnet for any on-chain tests.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| [apps/web](apps/web/) | React trading UI, domain model and mock adapter |
+| [apps/video](apps/video/) | Remotion scenes, narration and bilingual subtitles |
+| [contracts/simple_orderbook](contracts/simple_orderbook/) | RISC-V Process with off-chain SSRI and on-chain Verify |
+| [crates/simple-orderbook-policy](crates/simple-orderbook-policy/) | Order format, matching engine, fees and shared settlement planner |
+| [tests](tests/) | SSRI and CKB-VM integration tests |
