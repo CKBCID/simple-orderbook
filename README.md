@@ -4,7 +4,7 @@ A CKB / xUDT limit order book built with [Common Intention Dispatch (CID)](https
 A trader signs once to place an order. The order can then fill across multiple
 transactions while keeping its limit price and priority.
 
-[Watch the animation][film] · [Run the web demo](#web-app) · [Replay a partial fill](#a-partial-fill-in-numbers) · [Build the contract](#rust-build-and-tests)
+[Watch the animation][film] · [Run the web demo](#web-app) · [Replay a partial fill](#a-partial-fill-in-numbers) · [Build the contract](#rust-build-and-tests) · [All commands](#project-commands)
 
 ## Orderbook × CID animation
 
@@ -77,7 +77,7 @@ Use Node.js 22.13+ and pnpm 10.15.1 at the repository root.
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm dev
+make web
 ```
 
 Open the URL printed by Vite. Run `pnpm check:web` for tests and a production
@@ -87,21 +87,39 @@ how a live implementation would supply orders, balances and trade history.
 
 ## Rust build and tests
 
-Use stable Rust and Clang 16 or newer with RISC-V support. The policy
-tests run on the host. Build the guest before running the end-to-end suite.
+Use stable Rust and Clang 16 or newer with RISC-V support. From the repository
+root, install the Rust target once and build the contract.
 
 ```sh
-cargo test --locked -p simple-orderbook-policy
-make -C contracts/simple_orderbook prepare
-make -C contracts/simple_orderbook build CARGO_ARGS=--locked
-cargo test --locked -p simple-orderbook-tests
+make prepare
+make build
 ```
+
+The binary is written to `build/release/simple_orderbook`. Run `make test`
+for the host policy tests. Run `make test-e2e` for the offline suite, which
+builds the contract first. To select a specific compiler, use
+`make build CLANG=clang-18`.
 
 The offline suite runs the Orderbook Process and the real xUDT script in
 CKB-VM. The [fixture](tests/src/fixture.rs) uses an always-success stand-in
 for the CID lock. The [dispatcher project](https://github.com/CKBCID/ckb-common-intention-dispatcher)
 tests the CID lock separately. These commands do not deploy contracts or
 broadcast transactions. Use testnet for any on-chain tests.
+
+## Project commands
+
+Run these commands from the repository root. For `make check`, complete both
+the [web setup](#web-app) and [Rust setup](#rust-build-and-tests) first.
+
+| Command | What it does |
+|---|---|
+| `make prepare` | Installs the `riscv64imac-unknown-none-elf` Rust target. |
+| `make` or `make build` | Builds all contracts through their own Makefiles. |
+| `make test` | Runs the Rust policy tests on the host. |
+| `make test-e2e` | Builds the contracts and runs the SSRI and CKB-VM tests. |
+| `make web` | Starts the Vite dev server with `pnpm dev`. |
+| `make check` | Runs both Rust suites, web tests, TypeScript checks and the production web build. |
+| `make clean` | Runs `cargo clean` and removes `build/release/` and `apps/web/dist/`. |
 
 ## Repository layout
 
