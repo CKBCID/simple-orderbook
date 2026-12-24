@@ -1,3 +1,4 @@
+import { useMarketUnits } from './MarketUnits'
 import { useId, useMemo, useRef, useState, type PointerEvent } from 'react'
 import type { Book } from '../domain/market'
 import { decimals, formatUnits, priceText } from '../domain/quote'
@@ -15,6 +16,7 @@ const quantity = (value: bigint) => formatUnits(value, decimals.CKB, 0, true)
 
 export function DepthChart({ book, price, onPick }: Props) {
   const { t } = useLanguage()
+  const { symbols } = useMarketUnits()
   const id = useId()
   const drag = useRef<number | null>(null)
   const [cursor, setCursor] = useState<LevelSelection | null>(null)
@@ -26,7 +28,7 @@ export function DepthChart({ book, price, onPick }: Props) {
         {t('暂无挂单深度', 'No depth available')}
         {book.last !== null && (
           <p>
-            {lastLabel} {priceText(book.last)} xUDT
+            {lastLabel} {priceText(book.last)} {symbols.xUDT}
           </p>
         )}
       </div>
@@ -132,7 +134,7 @@ export function DepthChart({ book, price, onPick }: Props) {
             >
               <span>{lastLabel}</span>
               <b>{priceText(last.price)}</b>
-              <span>xUDT</span>
+              <span>{symbols.xUDT}</span>
             </div>
           </>
         )}
@@ -173,7 +175,9 @@ export function DepthChart({ book, price, onPick }: Props) {
             aria-label={
               (point.side === 'bids' ? t('买盘 ', 'Bids ') : t('卖盘 ', 'Asks ')) +
               priceText(point.price) +
-              t(' xUDT，累计 ', ' xUDT, total ') +
+              ' ' +
+              symbols.xUDT +
+              t('，累计 ', ', total ') +
               quantity(point.total) +
               t(' CKB，填入限价', ' CKB, set limit price')
             }

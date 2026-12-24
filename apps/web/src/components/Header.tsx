@@ -1,6 +1,8 @@
 import { useState } from 'react'
-import type { Snapshot } from '../domain/market'
+import { tokenFor } from '../domain/tokens'
+import type { Market, Snapshot } from '../domain/market'
 import { type Language, useLanguage, networkName } from '../i18n'
+import { useWallet } from './WalletContext'
 import { AccountPanel } from './AccountPanel'
 import { Icon, Coin } from './Icon'
 
@@ -15,6 +17,11 @@ interface HeaderProps {
 export function Header({ snapshot, simulated, dark, setDark, setLanguage }: HeaderProps) {
   const { t, en } = useLanguage()
   const [walletOpen, setWalletOpen] = useState(false)
+  const wallet = useWallet()
+  const connect = snapshot.walletEnabled && wallet && !wallet.connected && !snapshot.account
+  const connectLabel = wallet?.connecting
+    ? t('连接中…', 'Connecting…')
+    : t('连接钱包', 'Connect wallet')
   const network = networkName(snapshot.network, en)
   const walletLabel = simulated ? t('模拟钱包', 'Demo wallet') : t('钱包', 'Wallet')
   const address = snapshot.account?.address
@@ -28,17 +35,24 @@ export function Header({ snapshot, simulated, dark, setDark, setLanguage }: Head
           <img src={import.meta.env.BASE_URL + 'mark.svg'} alt="" />
           <span>Orderbook</span>
           {simulated && <span className="demo">{t('模拟', 'Demo')}</span>}
+          {snapshot.readOnly && <span className="demo">{t('只读', 'Read-only')}</span>}
         </div>
         <div className="top-actions row">
           <span className="network">{network}</span>
           <button
             id="account"
             title={address}
-            aria-label={walletLabel}
-            onClick={() => setWalletOpen(true)}
+            aria-label={connect ? connectLabel : walletLabel}
+            disabled={wallet?.connecting}
+            onClick={() => (connect ? wallet?.connect() : setWalletOpen(true))}
           >
             <Icon name="wallet" />
-            <span>{shortAddress ?? t('未连接钱包', 'Disconnected')}</span>
+            <span>
+              {connect
+                ? connectLabel
+                : (shortAddress ??
+                  (snapshot.readOnly ? t('只读', 'Read-only') : t('未连接钱包', 'Disconnected')))}
+            </span>
           </button>
           <button id="lang" popoverTarget="languages" aria-label={t('选择语言', 'Choose language')}>
             <Icon name="globe" />
@@ -83,6 +97,7 @@ export function Header({ snapshot, simulated, dark, setDark, setLanguage }: Head
       {walletOpen && (
         <AccountPanel
           account={snapshot.account}
+          readOnly={snapshot.readOnly}
           network={network}
           walletLabel={walletLabel}
           walletNote={
@@ -91,7 +106,15 @@ export function Header({ snapshot, simulated, dark, setDark, setLanguage }: Head
                   '演示余额仅在当前页面生效，刷新后重置。',
                   'Demo balances reset when you reload this page.',
                 )
-              : ''
+              : snapshot.readOnly
+                ? t(
+                    '只读观察地址。CKB 仅统计无类型且数据为空的 Cell。',
+                    'Watch only. CKB includes only untyped Cells with empty data.',
+                  )
+                : t(
+                    'CCC 测试网钱包。请保留一个同地址的普通 CKB Cell 用于超时撤单。',
+                    'CCC testnet wallet. Keep a plain CKB Cell at this address for timeout refunds.',
+                  )
           }
           onClose={() => setWalletOpen(false)}
         />
@@ -100,30 +123,56 @@ export function Header({ snapshot, simulated, dark, setDark, setLanguage }: Head
   )
 }
 
-// The adapter currently exposes one CKB / xUDT market.
-export function PairSelector({ network }: { network: string }) {
+export function PairSelector({
+  snapshot,
+  onChange,
+}: {
+  snapshot: Snapshot
+  onChange?: (market: Market) => void
+}) {
   const { en, t } = useLanguage()
+  const { network, market, markets = [market] } = snapshot
+  const pair = 'CKB / ' + tokenFor(market.quoteTypeHash).symbol
   return (
     <>
       <button
         id="pair"
         popoverTarget="markets"
-        aria-label={t('选择交易对，当前 CKB / xUDT', 'Select pair, current CKB / xUDT')}
+        aria-label={t('选择交易对，当前 ', 'Select pair, current ') + pair}
       >
         <span className="pair-coins">
           <Coin asset="CKB" />
           <Coin asset="xUDT" />
         </span>
-        CKB / xUDT <Icon name="down" />
+        {pair} <Icon name="down" />
       </button>
       <div popover="auto" id="markets" className="choice">
         <div className="between">
           <strong>{t('选择交易对', 'Select pair')}</strong>
           <small>{networkName(network, en)}</small>
         </div>
-        <button popoverTarget="markets" popoverTargetAction="hide" aria-current="true">
-          CKB / xUDT <Icon name="check" />
-        </button>
+        {markets.map((option) => {
+          const selected = market.id === option.id
+          const token = tokenFor(option.quoteTypeHash)
+          return (
+            <button
+              key={option.id}
+              popoverTarget="markets"
+              popoverTargetAction="hide"
+              aria-current={selected}
+              title={option.quoteTypeHash}
+              onClick={() => {
+                if (!selected) onChange?.(option)
+              }}
+            >
+              CKB / {token.symbol}
+              {!token.testnetType &&
+                markets.length > 1 &&
+                ' · ' + option.quoteTypeHash.slice(0, 10)}
+              {selected && <Icon name="check" />}
+            </button>
+          )
+        })}
       </div>
     </>
   )

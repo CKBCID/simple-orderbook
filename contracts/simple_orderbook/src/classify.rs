@@ -41,18 +41,10 @@ pub fn classify_packed_intention_excluding(
     let Ok(output) = CellOutput::from_slice(output_bytes) else {
         return FILTER_MALFORMED_CELL;
     };
-    let lock = packed_to_cid_script(&output.lock());
-    let capacity: u64 = output.capacity().unpack();
-    let type_script = output.type_().to_opt().map(|t| {
-        let code_hash: [u8; 32] = t.code_hash().unpack();
-        let hash_type: u8 = t.hash_type().into();
-        (code_hash, hash_type)
-    });
-    let typ_ref = type_script.as_ref().map(|(h, ht)| (h, *ht));
-    classify_intention_excluding_process_lock(
-        &lock,
-        capacity,
-        typ_ref,
+    classify_live_intention_excluding(
+        &output.lock(),
+        output.capacity().unpack(),
+        output.type_().to_opt().as_ref(),
         data,
         process_lock_code_hash,
     )
@@ -88,6 +80,16 @@ pub fn classify_live_intention_excluding(
     data: &[u8],
     process_lock_code_hash: Option<&[u8; 32]>,
 ) -> i8 {
+    // Only these four TYPE_ID tokens have a defined precision here. Never
+    // interpret an unregistered token on the same deployment as 18 decimals.
+    if let Some(script) = type_script {
+        if u8::from(script.hash_type()) == cid_protocol::SCRIPT_HASH_TYPE_TYPE {
+            let hash: [u8; 32] = script.calc_script_hash().unpack();
+            if !simple_orderbook_policy::TESTNET_QUOTES.contains(&hash) {
+                return FILTER_UNSUPPORTED_ASSET;
+            }
+        }
+    }
     let cid_lock = packed_to_cid_script(lock);
     let typ = type_script.map(|t| {
         let code_hash: [u8; 32] = t.code_hash().unpack();

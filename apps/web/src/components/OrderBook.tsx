@@ -1,3 +1,4 @@
+import { useMarketUnits } from './MarketUnits'
 import { useState } from 'react'
 import { type Book } from '../domain/market'
 import { decimals, formatUnits, priceText } from '../domain/quote'
@@ -81,13 +82,14 @@ export function OrderBook({
   onPick,
 }: BookProps) {
   const { t } = useLanguage()
+  const { symbols } = useMarketUnits()
   const [showCells, setShowCells] = useState(false)
   const percent = book.bidPercent
   const count = book.asks.concat(book.bids).reduce((n, level) => n + level.cells.length, 0)
   return (
     <>
       <Quotes book={book} tip={tip} onPick={onPick} />
-      <section id="book" aria-label={t('CKB / xUDT 行情', 'CKB / xUDT market')}>
+      <section id="book" aria-label={'CKB / ' + symbols.xUDT + t(' 行情', ' market')}>
         <div className="between book-heading">
           <div className="line book-mode">
             <div className="book-views" role="group" aria-label={t('行情视图', 'Market view')}>

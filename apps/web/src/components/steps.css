@@ -1,0 +1,148 @@
+.task-progress {
+  --accent: var(--g);
+  width: 100%;
+  max-width: 550px;
+  margin: 10px auto 0;
+  text-align: left;
+  color: var(--mut);
+  font: 500 12px/1.35 var(--body);
+  font-variant-numeric: tabular-nums;
+}
+.task-current {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  color: var(--accent);
+  font-weight: 650;
+  margin-bottom: 6px;
+}
+.task-progress ol {
+  display: flex;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  gap: 4px;
+}
+.task-progress li {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+.task-progress li::before {
+  content: '';
+  display: block;
+  height: 5px;
+  background: var(--grid);
+  margin-bottom: 5px;
+  border-radius: 1px;
+}
+.task-progress li[data-complete]::before {
+  background: var(--accent);
+}
+.task-progress li[aria-current] {
+  color: var(--accent);
+  font-weight: 650;
+}
+.task-progress li[aria-current]::before {
+  background: repeating-linear-gradient(115deg, var(--accent) 0 5px, transparent 5px 8px)
+    var(--grid);
+  background-size: 18px 100%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .task-progress li[aria-current]::before {
+    animation: task-stripes 1s linear infinite;
+  }
+}
+@keyframes task-stripes {
+  to {
+    background-position: 18px 0;
+  }
+}
+#review .task-progress {
+  color: var(--quiet);
+  --accent: light-dark(#815019, #ffe392);
+}
+.message-log .task-progress {
+  padding: 0 10px 8px;
+}
+.transaction-sync {
+  padding: 0 12px 10px;
+  text-align: center;
+  color: var(--mut);
+  font-size: 12px;
+}
+#empty .task-progress {
+  max-width: 380px;
+  padding: 0 10px;
+}
+.market-update {
+  position: fixed;
+  z-index: 10;
+  top: calc(env(safe-area-inset-top, 0px) + 12px);
+  inset-inline: 0;
+  margin-inline: auto;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 10px 16px;
+  background: var(--bg);
+  border: 2px solid var(--rim);
+  border-radius: 9px;
+  box-shadow:
+    0 3px var(--cast),
+    0 6px 18px #061e1821;
+  color: var(--mut);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.market-update .task-progress {
+  margin: 0;
+  width: 310px;
+  max-width: 100%;
+}
+.market-update button {
+  pointer-events: auto;
+  color: var(--g);
+  font-weight: 650;
+  min-height: 40px;
+  padding-inline: 8px;
+}
+@media (max-width: 1439px) {
+  .market-update {
+    top: calc(env(safe-area-inset-top, 0px) + 72px);
+  }
+}
+@media (max-width: 959px) {
+  /* In the single-column layout, leave the pair selector and message tab clear. */
+  .market-update {
+    top: calc(env(safe-area-inset-top, 0px) + 134px);
+    max-width: calc(100% - 104px);
+  }
+}
+@media (max-width: 759px) {
+  .market-update {
+    padding: 6px 8px;
+    font-size: 11px;
+  }
+  .market-update:has(.task-progress) {
+    flex-direction: column;
+    gap: 5px;
+  }
+  .task-progress li {
+    font-size: 10px;
+  }
+}
+@media (max-width: 359px) {
+  .market-update {
+    right: 36px;
+    max-width: calc(100% - 68px);
+  }
+}

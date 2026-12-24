@@ -27,8 +27,8 @@ use ckb_std::ckb_types::prelude::*;
 use serde::{Deserialize, Serialize};
 use simple_orderbook_policy::{
     fee_from_tx_molecule_len, occupied_capacity_shannons, packed_script_args_len, plan_settlement,
-    ProcessLockArgs, SettleInput, SettlementOutput, SettlementPlan, CKB_TYPE_HASH,
-    FEE_RATE_DEFAULT_PERMILLE,
+    OrderbookState, ProcessLockArgs, SettleInput, SettlementOutput, SettlementPlan, TradingPair,
+    CKB_TYPE_HASH, FEE_RATE_DEFAULT_PERMILLE,
 };
 
 /// Max Intentions the sequencer may feed this round.
@@ -61,42 +61,51 @@ fn decode_context(bytes: &[u8]) -> core::result::Result<RoundContext, ProcessErr
 
 /// SSRI handler for `Process.init_state`.
 ///
-/// Stdin: `instance_salt` (opaque bytes; may be empty), or a canonically
-/// encoded [`simple_orderbook_policy::OrderbookState`] table when the deployer
-/// configures pairs / fee lock / fee rate / timeout up front. Anything else
-/// falls back to the default state (5-minute timeout, no pairs, 3‰ fee), which
-/// settles nothing until the state cell is configured.
+/// A canonical [`OrderbookState`] overrides the testnet market. Other input
+/// is an opaque instance salt (possibly empty). The salt distinguishes locks
+/// but must not change the asset or fee recipient.
 /// Stdout: **only** the initial Process state cell data.
 pub fn init_state_handler(
     _src: &SsriSource,
     _args: SsriArgs,
 ) -> core::result::Result<Vec<u8>, ProcessError> {
-    let stdin = read_stdin().unwrap_or_default();
-    let state = match simple_orderbook_policy::decode_state(&stdin) {
-        Ok(state)
-            if simple_orderbook_policy::encode_state(&state)
-                .ok()
-                .as_deref()
-                == Some(&stdin[..]) =>
-        {
-            state
+    let stdin = read_stdin()?;
+    if let Ok(state) = simple_orderbook_policy::decode_state(&stdin) {
+        let encoded =
+            simple_orderbook_policy::encode_state(&state).map_err(|_| ProcessError::ReadFailed)?;
+        if encoded == stdin {
+            return Ok(encoded);
         }
-        _ => default_state(),
-    };
-    simple_orderbook_policy::encode_state(&state).map_err(|_| ProcessError::ReadFailed)
+    }
+    simple_orderbook_policy::encode_state(&default_state()?).map_err(|_| ProcessError::ReadFailed)
 }
 
-fn default_state() -> simple_orderbook_policy::OrderbookState {
-    simple_orderbook_policy::OrderbookState {
+fn default_state() -> Result<OrderbookState, ProcessError> {
+    // Testnet deployment owner's secp256k1 lock receives the token fees.
+    let xudt_fee_lock = cid_protocol::Script {
+        code_hash: [
+            0x9b, 0xd7, 0xe0, 0x6f, 0x3e, 0xcf, 0x4b, 0xe0, 0xf2, 0xfc, 0xd2, 0x18, 0x8b, 0x23,
+            0xf1, 0xb9, 0xfc, 0xc8, 0x8e, 0x5d, 0x4b, 0x65, 0xa8, 0x63, 0x7b, 0x17, 0x72, 0x3b,
+            0xbd, 0xa3, 0xcc, 0xe8,
+        ],
+        hash_type: cid_protocol::SCRIPT_HASH_TYPE_TYPE,
+        args: alloc::vec![
+            0x94, 0x0f, 0x04, 0xac, 0xe4, 0xba, 0x9f, 0x2e, 0x59, 0xef, 0x1a, 0x1a, 0xf6, 0xf9,
+            0x9d, 0x9e, 0xea, 0x25, 0xca, 0x8d
+        ],
+    };
+    Ok(OrderbookState {
         timeout_blocks: 25,
-        xudt_fee_lock: cid_protocol::Script {
-            code_hash: [0u8; 32],
-            hash_type: 1,
-            args: Vec::new(),
-        },
-        pairs: Vec::new(),
+        xudt_fee_lock,
+        pairs: simple_orderbook_policy::TESTNET_QUOTES
+            .into_iter()
+            .map(|quote| TradingPair {
+                base: CKB_TYPE_HASH,
+                quote,
+            })
+            .collect(),
         fee_rate_permille: FEE_RATE_DEFAULT_PERMILLE,
-    }
+    })
 }
 
 /// SSRI handler for `Process.new_context`.

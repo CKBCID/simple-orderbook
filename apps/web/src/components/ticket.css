@@ -173,6 +173,11 @@
 }
 #swap .amount-line {
   margin-top: 2px;
+  gap: 6px;
+}
+#swap .amount-value {
+  flex: 1;
+  min-width: 0;
   container-type: inline-size;
 }
 #swap input:not([type='range']) {
@@ -181,7 +186,7 @@
 }
 #swap .amount-line input {
   width: 100%;
-  font-size: clamp(13px, calc((100cqi - 87px) * 1.7 / var(--digits)), 27px);
+  font-size: clamp(13px, calc(158cqi / var(--digits)), 27px);
   line-height: 1.15;
   font-weight: 700;
   letter-spacing: -0.04em;
@@ -292,6 +297,7 @@
   color: var(--g);
 }
 #swap .ticket-action {
+  container-type: inline-size;
   padding: 7px var(--pad) 15px;
 }
 #swap .limit-field {
@@ -309,6 +315,24 @@
   font-weight: 660;
   font-size: 17px;
   letter-spacing: -0.025em;
+}
+
+/* Keep eight-digit fractions visible next to long token symbols. */
+@container (max-width: 334px) {
+  #swap .limit-field[data-long='true'] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 2px;
+    justify-items: start;
+  }
+  #swap .limit-field[data-long='true'] #best {
+    grid-area: 1 / 2;
+    justify-self: end;
+  }
+  #swap .limit-field[data-long='true'] #price {
+    width: 100%;
+    text-align: left;
+  }
 }
 
 #swap .ticket-cta {
@@ -394,6 +418,7 @@
 }
 #swap .review-amounts {
   margin-top: 10px;
+  container-type: inline-size;
 }
 #swap .review-amounts > div {
   background: var(--box);
@@ -414,7 +439,10 @@
   letter-spacing: -0.035em;
 }
 #swap .review-amounts .token {
-  width: 79px;
+  min-width: 79px;
+}
+#swap .review-amounts small {
+  flex: none;
 }
 #swap dl {
   font-size: 13px;
@@ -457,22 +485,87 @@
   margin: 4px 0 0;
   color: var(--r);
 }
-#swap #submitOrder {
-  margin-top: 10px;
+#swap .fee-spinner {
+  display: inline-block;
+  vertical-align: middle;
+  margin-inline: 3px;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--edge-color);
+  border-top-color: currentColor;
+  border-right-color: currentColor;
+  border-radius: 50%;
 }
-#swap .order-notice {
+@media (prefers-reduced-motion: no-preference) {
+  #swap .fee-spinner {
+    animation: fee-spin 800ms linear infinite;
+  }
+}
+@keyframes fee-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+#swap .prepare-error button {
+  margin-left: 5px;
+  text-decoration: underline;
+  font-weight: 650;
+  color: inherit;
+}
+#swap .confirm-action {
+  position: relative;
   margin-top: 10px;
   border-radius: 6px;
-  padding: 6px 12px;
-  background: var(--bg);
-  color: var(--txt);
+}
+#swap #submitOrder {
+  margin-top: 0;
+}
+#swap #submitOrder:disabled {
+  background: light-dark(#d9dcd7, #515754);
+  color: light-dark(#555d58, #d4d9d6);
+  border-color: light-dark(#868c88, #757c77);
+  box-shadow:
+    inset 0 -3px #0001,
+    0 2px #0003;
+  font-size: 16px;
+  opacity: 1;
+}
+#swap .confirm-action[tabindex] {
+  cursor: not-allowed;
+}
+#swap .confirm-action[tabindex] #submitOrder {
+  pointer-events: none;
+}
+#swap #prepare-tip {
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 7px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 100%;
+  padding: 7px 12px;
+  background: #23352d;
+  box-shadow: 0 2px 6px #0003;
+  color: #fff;
+  text-align: center;
   font-size: 12px;
+  border-radius: 5px;
+  pointer-events: none;
+  visibility: hidden;
 }
-#swap .order-notice button {
-  color: var(--g);
-  font-weight: 650;
+#swap #prepare-tip::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 100%;
+  transform: translateX(-50%);
+  border: 5px solid transparent;
+  border-bottom-color: #23352d;
 }
-
+#swap .confirm-action:is(:hover, :focus-visible) #prepare-tip {
+  visibility: visible;
+}
 #swap #settings,
 #swap #edit {
   font-size: 12px;
@@ -551,7 +644,7 @@
     font-size: 18px;
   }
   #swap .amount-line input {
-    font-size: clamp(13px, calc((100cqi - 87px) * 1.7 / var(--digits)), 25px);
+    font-size: clamp(13px, calc(158cqi / var(--digits)), 25px);
   }
   #swap .amounts {
     padding-top: 11px;
@@ -564,7 +657,7 @@
   }
   #swap .review-amounts .token {
     font-size: 15px;
-    width: 69px;
+    min-width: 69px;
     gap: 4px;
   }
   #swap .review-amounts b {
@@ -582,6 +675,19 @@
   }
   #swap #net {
     line-height: 1.15;
+  }
+}
+@container (max-width: 310px) {
+  #swap .review-amounts > div {
+    gap: 5px;
+    padding-inline: 7px;
+  }
+  #swap .review-amounts b {
+    font-size: 17px;
+  }
+  #swap .review-amounts .token {
+    font-size: 13px;
+    gap: 4px;
   }
 }
 @media (max-width: 365px) {

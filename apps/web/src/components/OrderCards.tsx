@@ -1,7 +1,9 @@
+import { useMarketUnits } from './MarketUnits'
 import { type ReactNode, useRef, useState } from 'react'
 import { transactionUrl } from '../domain/explorer'
 import {
   type OrderCell,
+  type PendingOrder,
   type OutPoint,
   type Trade,
   orderHistory,
@@ -10,7 +12,7 @@ import {
   priorityBlock,
   remainingBase,
 } from '../domain/market'
-import { decimals, describe, formatUnits, priceText } from '../domain/quote'
+import { decimals, formatUnits, priceText } from '../domain/quote'
 import { networkName, useLanguage } from '../i18n'
 import { Icon } from './Icon'
 import './orders.css'
@@ -138,17 +140,21 @@ type ChainContext = Pick<ChainPointProps, 'network' | 'simulated'>
 
 export function TradeDetails({ trade, network, simulated }: ChainContext & { trade: Trade }) {
   const { en, t } = useLanguage()
+  const { places, describe } = useMarketUnits()
   const { history, side, size, quote, fee } = trade
   const receive = side === 'bid' ? 'CKB' : 'xUDT'
   const gross = side === 'bid' ? size : quote
   // A better execution price can leave a bid with funds after filling its quoted CKB size.
-  const remaining = history && remainingBase(history)
+  const remaining = history && remainingBase(history, places.xUDT)
   const facts: DetailsProps['facts'] = [
     [t('手续费', 'Fee'), describe(fee, receive)],
     [t('实际到账', 'Net received'), describe(gross - fee, receive)],
     [t('交易内成交序号', 'Fill index'), trade.fillIndex],
     [t('网络', 'Network'), networkName(network, en)],
-    [t('原始委托量', 'Order size'), history ? ckb(originalBase(history)) + ' CKB' : '—'],
+    [
+      t('原始委托量', 'Order size'),
+      history ? ckb(originalBase(history, places.xUDT)) + ' CKB' : '—',
+    ],
     [t('累计成交', 'Cumulative fill'), history ? ckb(history.filledBase) + ' CKB' : '—'],
     [
       t('成交后剩余', 'Remaining after fill'),
@@ -174,13 +180,14 @@ export function TradeDetails({ trade, network, simulated }: ChainContext & { tra
 }
 
 interface CellProps extends ChainContext {
-  cell: OrderCell
+  cell: OrderCell | PendingOrder
   context: 'book' | 'ledger'
   compact?: boolean
 }
 
 export function CellDetails({ cell, network, simulated, context, compact }: CellProps) {
   const { en, t } = useLanguage()
+  const { symbols, places, describe } = useMarketUnits()
   const bid = cell.side === 'bid'
   const history = orderHistory(cell)
   const facts: DetailsProps['facts'] = [
@@ -189,13 +196,16 @@ export function CellDetails({ cell, network, simulated, context, compact }: Cell
     [t('滑点容差', 'Slippage'), (cell.slippageBps / 100).toFixed(2) + '%'],
     [t('Cell 容量', 'Cell capacity'), ckb(cell.capacity) + ' CKB'],
     [t('Lock 脚本', 'Lock script'), 'CID Intention'],
-    [t('Type 脚本', 'Type script'), bid ? 'xUDT' : t('无', 'None')],
+    [t('Type 脚本', 'Type script'), bid ? symbols.xUDT : t('无', 'None')],
     [t('剩余单序号', 'Residual sequence'), cell.residualSeq.toString()],
     [t('网络', 'Network'), networkName(network, en)],
   ]
-  if (context === 'book') {
+  if ('pendingStatus' in cell) {
+    facts.unshift([t('输出序号', 'Output index'), cell.outPoint.index])
+    if (compact) facts.unshift([t('委托量', 'Order size'), ckb(cell.remaining) + ' CKB'])
+  } else if (context === 'book') {
     facts.unshift(
-      [t('委托量', 'Order size'), history ? ckb(originalBase(history)) + ' CKB' : '—'],
+      [t('委托量', 'Order size'), history ? ckb(originalBase(history, places.xUDT)) + ' CKB' : '—'],
       [t('确认区块', 'Block'), block(cell.confirmationBlock)],
       [t('首次挂单区块', 'First order block'), block(priorityBlock(cell))],
       [t('输出序号', 'Output index'), cell.outPoint.index],
@@ -213,7 +223,7 @@ export function CellDetails({ cell, network, simulated, context, compact }: Cell
           )}
         </p>
       )}
-      {context === 'ledger' && cell.residualSeq > 0n && (
+      {context === 'ledger' && !('pendingStatus' in cell) && cell.residualSeq > 0n && (
         <p>
           {t(
             '剩余委托转入新 Cell，仍按首次挂单区块 ' + block(priorityBlock(cell)) + ' 排队。',
@@ -236,6 +246,7 @@ interface OrderCardsProps {
 
 export function OrderCards({ cells, network, showOwner, simulated }: OrderCardsProps) {
   const { t } = useLanguage()
+  const { symbols } = useMarketUnits()
   return cells.map((cell) => (
     <article className="order" data-side={cell.side} key={outPointKey(cell.outPoint)}>
       <details className="cell-details" open={showOwner || undefined}>
@@ -245,7 +256,9 @@ export function OrderCards({ cells, network, showOwner, simulated }: OrderCardsP
             {showOwner && cell.mine ? t(' · 我的', ' · Mine') : ''}
           </span>
           <span>{ckb(cell.remaining)} CKB</span>
-          <span>{priceText(cell.price)} xUDT</span>
+          <span>
+            {priceText(cell.price)} {symbols.xUDT}
+          </span>
           <small>
             {cell.residualSeq > 0n ? t('部分成交', 'Partially filled') : t('等待撮合', 'Open')}
           </small>

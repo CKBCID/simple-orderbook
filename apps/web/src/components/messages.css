@@ -1,0 +1,224 @@
+.message-tab,
+.message-toast,
+.message-log {
+  --message-top: clamp(96px, 28dvh, 320px);
+  position: fixed;
+  inset: var(--message-top) 0 auto auto;
+  margin: 0;
+  z-index: 12;
+  color: var(--txt);
+  background: var(--bg);
+  border: 2px solid var(--rim);
+  border-radius: 9px;
+  box-shadow:
+    0 3px var(--cast),
+    0 6px 18px #061e1821;
+}
+.message-tab {
+  z-index: 13;
+  border-right: 0;
+  border-radius: 9px 0 0 9px;
+  width: 44px;
+  height: 46px;
+  background: var(--tag);
+  transition:
+    background-color 0.16s,
+    transform 0.16s;
+}
+@media (max-width: 959px) {
+  .message-tab,
+  .message-toast,
+  .message-log {
+    --message-top: min(146px, 30svh);
+  }
+  .message-tab {
+    width: 40px;
+    height: 42px;
+  }
+  .message-tab svg {
+    width: 20px;
+  }
+  .message-toast,
+  .message-log {
+    right: 48px;
+    width: min(355px, calc(100% - 58px));
+  }
+}
+.message-tab:hover {
+  background: var(--lift);
+}
+.message-tab:active {
+  transform: translateY(2px);
+}
+.message-tab span {
+  position: absolute;
+  left: -7px;
+  top: -9px;
+  min-width: 20px;
+  padding: 0 4px;
+  border: 2px solid var(--bg);
+  border-radius: 10px;
+  background: #bb391c;
+  color: white;
+  font: 700 11px/16px var(--body);
+}
+.message-toast,
+.message-log {
+  right: 54px;
+  width: min(355px, calc(100vw - 64px));
+  font: 14px/1.5 var(--body);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  padding: 0;
+}
+.message-log:popover-open {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - var(--message-top) - 20px);
+}
+.message-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0 3px 14px;
+  background: var(--tag);
+}
+.message-heading strong {
+  margin-right: auto;
+}
+.message-heading button,
+.message-toast button {
+  min-width: 40px;
+  min-height: 40px;
+  color: var(--g);
+  font-weight: 600;
+}
+.message-heading button:last-child,
+.message-toast button {
+  font-size: 21px;
+  color: var(--mut);
+}
+.message-heading button:hover,
+.message-toast button:hover {
+  color: var(--txt);
+}
+.message-log ol {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.message-log li + li {
+  border-top: 1px dashed var(--grid);
+}
+.message-log p {
+  padding: 20px 10px;
+  text-align: center;
+  color: var(--mut);
+}
+.message-body {
+  padding: 12px 12px 12px 29px;
+  position: relative;
+}
+.message-body::before {
+  content: '';
+  position: absolute;
+  top: 19px;
+  left: 12px;
+  width: 8px;
+  height: 8px;
+  background: var(--guide);
+}
+.message-body[data-tone='success']::before {
+  background: var(--g);
+}
+.message-body[data-tone='error']::before {
+  background: var(--r);
+}
+.message-body[data-tone='warning']::before {
+  background: var(--press-shadow);
+}
+.message-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  font-size: 12px;
+  color: var(--mut);
+  margin-top: 4px;
+}
+.message-meta a {
+  color: var(--g);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.message-toast {
+  --timeout: 5s;
+  padding: 0 30px 3px 0;
+  animation:
+    message-in 0.24s ease-out both,
+    message-out 0.2s ease-in calc(var(--timeout) + 0.24s) forwards;
+}
+.message-toast button {
+  position: absolute;
+  right: 0;
+  top: 0;
+}
+.message-toast::after {
+  content: '';
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  height: 3px;
+  width: 100%;
+  background: var(--g);
+  transform-origin: left;
+  animation: message-clock var(--timeout) linear 0.24s forwards;
+}
+.message-toast:has([data-tone='error'])::after {
+  background: var(--r);
+}
+.message-toast:has([data-tone='warning'])::after {
+  background: var(--press-shadow);
+}
+.message-toast:focus-within,
+.message-toast:focus-within::after {
+  animation-play-state: paused;
+}
+@media (hover: hover) {
+  .message-toast:hover,
+  .message-toast:hover::after {
+    animation-play-state: paused;
+  }
+}
+@keyframes message-in {
+  from {
+    transform: translateX(calc(100% + 60px));
+    opacity: 0;
+  }
+}
+@keyframes message-out {
+  to {
+    transform: translateX(calc(100% + 60px));
+    opacity: 0;
+  }
+}
+@keyframes message-clock {
+  to {
+    transform: scaleX(0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* Keep the timeout event even with the global animation reset. */
+  .message-toast {
+    animation: message-expire var(--timeout) steps(1, end) forwards !important;
+  }
+  .message-toast::after {
+    animation: message-clock var(--timeout) steps(5) forwards !important;
+  }
+  @keyframes message-expire {
+    to {
+      opacity: 0;
+    }
+  }
+}

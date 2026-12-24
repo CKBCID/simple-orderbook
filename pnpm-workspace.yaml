@@ -1,2 +1,5 @@
 packages:
   - 'apps/web'
+
+patchedDependencies:
+  '@ckb-cid/intention-ccc@0.1.0': patches/@ckb-cid__intention-ccc@0.1.0.patch

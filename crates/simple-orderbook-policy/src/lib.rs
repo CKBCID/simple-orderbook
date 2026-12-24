@@ -33,7 +33,8 @@ pub use payload::{
 pub use price::{
     apply_fee_permille, base_min_for_quote_min, decimals_of, display_price_to_quote_min,
     min_to_display_price, net_after_fee, price_within_slippage, quote_min_for_base_min,
-    type_hash_of_target, CKB_DECIMALS, CKB_TYPE_HASH, PRICE_SCALE, XUDT_DECIMALS,
+    type_hash_of_target, CKB_DECIMALS, CKB_TYPE_HASH, PRICE_SCALE, TESTNET_QUOTES,
+    TESTNET_XUDT_CODE_HASH, XUDT_DECIMALS,
 };
 pub use settle::{
     packed_script_args_len, plan_settlement, SettleInput, SettlementOutput, SettlementPlan,
@@ -208,7 +209,9 @@ pub fn classify_intention_excluding_process_lock(
             }
         }
         Some((code_hash, hash_type)) => {
-            if !is_standard_xudt(code_hash, hash_type) {
+            let testnet = hash_type == cid_protocol::SCRIPT_HASH_TYPE_TYPE
+                && *code_hash == TESTNET_XUDT_CODE_HASH;
+            if !testnet && !is_standard_xudt(code_hash, hash_type) {
                 return FILTER_UNSUPPORTED_ASSET;
             }
             if parse_xudt_amount(data).unwrap_or(0) == 0 {
