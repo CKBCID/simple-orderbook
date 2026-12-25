@@ -86,23 +86,34 @@ function paymentAmount(cell: Cell, side: 'ask' | 'bid', token: string, owner: Sc
   return quantity(cell.output.capacity) - BigInt(41 + hexToBytes(owner.args).length) * 100000000n
 }
 
-function classifyOutputs(outputs: Cell[], cid: Script, feeLock: Script) {
-  const payments: Cell[] = []
-  const residuals: Cell[] = []
-  const fees: Cell[] = []
-  let i = 0
-  while (
-    i < outputs.length &&
-    !isCidLock(outputs[i], cid) &&
-    !sameScript(outputs[i].output.lock, feeLock)
-  ) {
-    payments.push(outputs[i++])
+// Canonical layout after the State recreate: one payment per spent order,
+// then CID residuals, then optional xUDT fee Cells. A trader whose user lock
+// equals `state.xudt_fee_lock` still receives a payment in the payment
+// section; fee Cells are identified by position, not by lock equality.
+function classifyOutputs(outputs: Cell[], cid: Script, feeLock: Script, paymentCount: number) {
+  const firstResidual = outputs.findIndex((cell) => isCidLock(cell, cid))
+  let payments: Cell[]
+  let residuals: Cell[]
+  let fees: Cell[]
+  if (firstResidual >= 0) {
+    let end = firstResidual
+    while (end < outputs.length && isCidLock(outputs[end], cid)) end++
+    payments = outputs.slice(0, firstResidual)
+    residuals = outputs.slice(firstResidual, end)
+    fees = outputs.slice(end)
+  } else {
+    if (outputs.length < paymentCount) throw new Error('Incomplete settlement')
+    payments = outputs.slice(0, paymentCount)
+    fees = outputs.slice(paymentCount)
+    residuals = []
   }
-  while (i < outputs.length && isCidLock(outputs[i], cid)) residuals.push(outputs[i++])
-  while (i < outputs.length) {
-    if (!sameScript(outputs[i].output.lock, feeLock)) throw new Error('Unexpected settlement output')
-    fees.push(outputs[i++])
-  }
+  if (
+    payments.length !== paymentCount ||
+    payments.some((cell) => isCidLock(cell, cid)) ||
+    residuals.some((cell) => !isCidLock(cell, cid)) ||
+    fees.some((cell) => isCidLock(cell, cid) || !sameScript(cell.output.lock, feeLock))
+  )
+    throw new Error('Unexpected settlement output')
   return { payments, residuals, fees }
 }
 
@@ -149,7 +160,7 @@ function settlementFills(
     .filter((p) => p.order.side === 'bid')
     .sort((a, b) => cmpBig(b.order.price, a.order.price) || byTime(a, b))
 
-  const { payments, residuals, fees } = classifyOutputs(outputs, cid, feeLock)
+  const { payments, residuals, fees } = classifyOutputs(outputs, cid, feeLock, orders.length)
   const collectQuote = (token: string) => fees.some((cell) => tokenAmount(cell, token) > 0n)
   const trades: Fill[] = []
   const paid = new Map<Participant, Cell>()

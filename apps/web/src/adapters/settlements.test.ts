@@ -6,6 +6,7 @@ import {
   disassembleTable,
   encodeCidArgsHex,
   hexToBytes,
+  scriptFromJson,
   scriptToJson,
 } from '@ckb-cid/intention'
 import { beforeEach, expect, it, vi } from 'vitest'
@@ -168,7 +169,21 @@ const occupied = (cell: Pick<Cell, 'output' | 'output_data'>) => {
   )
 }
 
-function rewriteOrder(cell: Cell, amount: bigint, out: string, residualSeq = 0n, orderTime = 0n) {
+const feeLock = {
+  code_hash: '0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8',
+  hash_type: 'type' as const,
+  args: '0x940f04ace4ba9f2e59ef1a1af6f99d9eea25ca8d',
+}
+const feeUserLock = scriptFromJson(feeLock)
+
+function rewriteOrder(
+  cell: Cell,
+  amount: bigint,
+  out: string,
+  residualSeq = 0n,
+  orderTime = 0n,
+  userLock?: ReturnType<typeof decodeCidArgs>['entry']['userLock'],
+) {
   const decoded = decodeCidArgs(hexToBytes(cell.output.lock.args))
   const side = cell.output.type ? 'xUDT' : 'CKB'
   const payload = encodeOrderPayload(
@@ -183,7 +198,7 @@ function rewriteOrder(cell: Cell, amount: bigint, out: string, residualSeq = 0n,
   const args = encodeCidArgsHex(
     createCidArgs({
       processTypeHash: decoded.processTypeHash,
-      userLock: decoded.entry.userLock,
+      userLock: userLock ?? decoded.entry.userLock,
       payloadData: assembleTable([fields[0], fields[1], fields[2], fields[3], seq, time]),
     }),
   )
@@ -263,11 +278,6 @@ it('reconciles a residual remainder and a collected fee Cell', async () => {
   residual.block_number = '0x400'
   const askPay = paymentCell(wideAsk, 99700000n, selected.txHash, 1)
   const bidPay = paymentCell(oneBid, 99700000n, selected.txHash, 2)
-  const feeLock = {
-    code_hash: '0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8',
-    hash_type: 'type' as const,
-    args: '0x940f04ace4ba9f2e59ef1a1af6f99d9eea25ca8d',
-  }
   const fee: Cell = {
     out_point: { tx_hash: selected.txHash, index: '0x4' },
     block_number: '0x400',
@@ -293,6 +303,141 @@ it('reconciles a residual remainder and a collected fee Cell', async () => {
   expect(await read(owner(wideAsk), selected, quote)).toMatchObject([
     { side: 'ask', size: 100000000n, quote: 100000000n, fee: 300000n },
   ])
+})
+
+function seedOrder(txs: Map<string, Transaction>, cell: Cell) {
+  txs.set(cell.out_point.tx_hash, {
+    tx_status: { status: 'committed', block_number: cell.block_number, block_hash: hash('ac') },
+    transaction: {
+      hash: cell.out_point.tx_hash,
+      inputs: [],
+      outputs: [cell.output],
+      outputs_data: [cell.output_data],
+    },
+  })
+}
+
+function commitSettlement(
+  txs: Map<string, Transaction>,
+  inputs: Cell[],
+  outputs: Cell[],
+) {
+  txs.set(selected.txHash, {
+    tx_status: { status: 'committed', block_number: '0x400', block_hash: hash('ac') },
+    transaction: {
+      hash: selected.txHash,
+      inputs: inputs.map((cell) => ({ previous_output: cell.out_point })),
+      outputs: outputs.map((cell) => cell.output),
+      outputs_data: outputs.map((cell) => cell.output_data),
+    },
+  })
+}
+
+function feeCell(token: Cell['output']['type'], amount: bigint, index: number): Cell {
+  const cell: Cell = {
+    out_point: { tx_hash: selected.txHash, index: '0x' + index.toString(16) },
+    block_number: '0x400',
+    output: { lock: feeLock, type: token, capacity: '0x0' },
+    output_data: tokenData(amount),
+  }
+  cell.output.capacity = ccc.numToHex(occupied(cell))
+  return cell
+}
+
+it('reads a fee-lock trader fill with no residual and no fee Cell', async () => {
+  const { ask, bid, txs, read } = fixture()
+  const quote = scriptHash(bid.output.type!)
+  const feeAsk = rewriteOrder(ask, 100000000n, hash('e1'), 0n, 0n, feeUserLock)
+  const oneBid = rewriteOrder(bid, 100000000n, hash('e2'))
+  seedOrder(txs, feeAsk)
+  seedOrder(txs, oneBid)
+  const askPay = paymentCell(feeAsk, 100000000n, selected.txHash, 1)
+  const bidPay = paymentCell(oneBid, 99700000n, selected.txHash, 2)
+  commitSettlement(txs, [state, feeAsk, oneBid], [state, askPay, bidPay])
+  expect(await read(feeLock, selected, quote)).toMatchObject([
+    { side: 'ask', size: 100000000n, quote: 100000000n, fee: 0n, payoutOutPoint: { ...selected, index: 1 } },
+  ])
+  expect(await read(owner(oneBid), selected, quote)).toMatchObject([
+    { side: 'bid', size: 100000000n, quote: 100000000n, fee: 300000n },
+  ])
+})
+
+it('reads a fee-lock trader fill that leaves a CID residual', async () => {
+  const { ask, bid, txs, read } = fixture()
+  const quote = scriptHash(bid.output.type!)
+  const feeAsk = rewriteOrder(ask, 200000000n, hash('e3'), 0n, 0n, feeUserLock)
+  const oneBid = rewriteOrder(bid, 100000000n, hash('e4'))
+  seedOrder(txs, feeAsk)
+  seedOrder(txs, oneBid)
+  const residual = rewriteOrder(feeAsk, 100000000n, selected.txHash, 1n, quantity(feeAsk.block_number), feeUserLock)
+  residual.out_point = { tx_hash: selected.txHash, index: '0x3' }
+  residual.block_number = '0x400'
+  const askPay = paymentCell(feeAsk, 100000000n, selected.txHash, 1)
+  const bidPay = paymentCell(oneBid, 99700000n, selected.txHash, 2)
+  commitSettlement(txs, [state, feeAsk, oneBid], [state, askPay, bidPay, residual])
+  expect(await read(feeLock, selected, quote)).toMatchObject([
+    { side: 'ask', size: 100000000n, quote: 100000000n, fee: 0n },
+  ])
+  expect(await read(owner(oneBid), selected, quote)).toMatchObject([{ side: 'bid', fee: 300000n }])
+})
+
+it('reads a fee-lock trader fill that also collects a trailing fee Cell', async () => {
+  const { ask, bid, txs, read } = fixture()
+  const quote = scriptHash(bid.output.type!)
+  const feeAsk = rewriteOrder(ask, 100000000n, hash('e5'), 0n, 0n, feeUserLock)
+  const oneBid = rewriteOrder(bid, 100000000n, hash('e6'))
+  seedOrder(txs, feeAsk)
+  seedOrder(txs, oneBid)
+  const askPay = paymentCell(feeAsk, 99700000n, selected.txHash, 1)
+  const bidPay = paymentCell(oneBid, 99700000n, selected.txHash, 2)
+  const fee = feeCell(bid.output.type, 300000n, 3)
+  commitSettlement(txs, [state, feeAsk, oneBid], [state, askPay, bidPay, fee])
+  expect(await read(feeLock, selected, quote)).toMatchObject([
+    { side: 'ask', size: 100000000n, quote: 100000000n, fee: 300000n },
+  ])
+  expect(await read(owner(oneBid), selected, quote)).toMatchObject([{ side: 'bid', fee: 300000n }])
+})
+
+it('reads mixed traders when one payment uses the fee lock', async () => {
+  const { ask, bid, txs, read } = fixture()
+  const quote = scriptHash(bid.output.type!)
+  const wideAsk = rewriteOrder(ask, 200000000n, hash('e7'))
+  const feeBid = rewriteOrder(bid, 100000000n, hash('e8'), 0n, 0n, feeUserLock)
+  const otherBid = rewriteOrder(bid, 100000000n, hash('e9'))
+  seedOrder(txs, wideAsk)
+  seedOrder(txs, feeBid)
+  seedOrder(txs, otherBid)
+  const askPay = paymentCell(wideAsk, 200000000n, selected.txHash, 1)
+  const feeBidPay = paymentCell(feeBid, 99700000n, selected.txHash, 2)
+  const otherBidPay = paymentCell(otherBid, 99700000n, selected.txHash, 3)
+  commitSettlement(txs, [state, wideAsk, feeBid, otherBid], [state, askPay, feeBidPay, otherBidPay])
+  expect(await read(owner(wideAsk), selected, quote)).toHaveLength(2)
+  expect(await read(feeLock, selected, quote)).toMatchObject([
+    { side: 'bid', size: 100000000n, quote: 100000000n, fee: 300000n },
+  ])
+  expect(await read(owner(otherBid), selected, quote)).toMatchObject([
+    { side: 'bid', size: 100000000n, quote: 100000000n, fee: 300000n },
+  ])
+})
+
+it('reads a fee-lock residual fill that also collects a trailing fee Cell', async () => {
+  const { ask, bid, txs, read } = fixture()
+  const quote = scriptHash(bid.output.type!)
+  const feeAsk = rewriteOrder(ask, 200000000n, hash('ea'), 0n, 0n, feeUserLock)
+  const oneBid = rewriteOrder(bid, 100000000n, hash('eb'))
+  seedOrder(txs, feeAsk)
+  seedOrder(txs, oneBid)
+  const residual = rewriteOrder(feeAsk, 100000000n, selected.txHash, 1n, quantity(feeAsk.block_number), feeUserLock)
+  residual.out_point = { tx_hash: selected.txHash, index: '0x3' }
+  residual.block_number = '0x400'
+  const askPay = paymentCell(feeAsk, 99700000n, selected.txHash, 1)
+  const bidPay = paymentCell(oneBid, 99700000n, selected.txHash, 2)
+  const fee = feeCell(bid.output.type, 300000n, 4)
+  commitSettlement(txs, [state, feeAsk, oneBid], [state, askPay, bidPay, residual, fee])
+  expect(await read(feeLock, selected, quote)).toMatchObject([
+    { side: 'ask', size: 100000000n, quote: 100000000n, fee: 300000n },
+  ])
+  expect(await read(owner(oneBid), selected, quote)).toMatchObject([{ side: 'bid', fee: 300000n }])
 })
 
 it('stops a State lineage walk that exceeds the bounded round cap', async () => {

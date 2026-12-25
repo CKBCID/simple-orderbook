@@ -163,7 +163,7 @@ the five outputs and the commands to replay the guest transaction.
 
 A refund spends the **current** Intention and returns assets to its
 `user_lock`. It leaves the State Cell unspent. The
-[CID lock pinned by this project](https://github.com/CKBCID/ckb-common-intention-dispatcher/blob/9259c677a84ac075392e264b93b6573a180cefcf/README.md#how-it-works)
+[CID lock pinned by this project](https://github.com/CKBCID/ckb-common-intention-dispatcher/blob/d27bff1b8ef55d63ccf811735ebf725052cb4e2f/README.md#how-it-works)
 selects the refund path from the transaction's inputs and outputs.
 
 | CID path | Conditions and result |

@@ -10,8 +10,9 @@ pub const PRICE_SCALE: u128 = 100_000_000; // 10^8
 
 /// CKB decimal places.
 pub const CKB_DECIMALS: u32 = 8;
-/// CKB testnet xUDT TYPE_ID. Keep this aligned with the CID protocol when
-/// updating the pinned dispatcher, which currently only knows Data1.
+/// CKB testnet xUDT TYPE_ID. Keep this aligned with
+/// `cid_protocol::XUDT_TESTNET_TYPE_HASH` (accepted by `is_standard_xudt`
+/// only when `cid-protocol` is built with the `testnet` feature).
 pub const TESTNET_XUDT_CODE_HASH: [u8; 32] = [
     0x25, 0xc2, 0x9d, 0xc3, 0x17, 0x81, 0x1a, 0x6f, 0x6f, 0x39, 0x85, 0xa7, 0xa9, 0xeb, 0xc4, 0x83,
     0x8b, 0xd3, 0x88, 0xd1, 0x9d, 0x0f, 0xee, 0xec, 0xf0, 0xbc, 0xd6, 0x0f, 0x6c, 0x09, 0x75, 0xbb,

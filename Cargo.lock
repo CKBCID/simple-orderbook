@@ -253,7 +253,7 @@ dependencies = [
 [[package]]
 name = "cid-intention-filter"
 version = "0.1.0"
-source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=9259c677a84ac075392e264b93b6573a180cefcf#9259c677a84ac075392e264b93b6573a180cefcf"
+source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=d27bff1b8ef55d63ccf811735ebf725052cb4e2f#d27bff1b8ef55d63ccf811735ebf725052cb4e2f"
 dependencies = [
  "cid-protocol",
  "serde",
@@ -263,7 +263,7 @@ dependencies = [
 [[package]]
 name = "cid-process-executor"
 version = "0.1.0"
-source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=9259c677a84ac075392e264b93b6573a180cefcf#9259c677a84ac075392e264b93b6573a180cefcf"
+source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=d27bff1b8ef55d63ccf811735ebf725052cb4e2f#d27bff1b8ef55d63ccf811735ebf725052cb4e2f"
 dependencies = [
  "anyhow",
  "cid-intention-filter",
@@ -279,7 +279,7 @@ dependencies = [
 [[package]]
 name = "cid-protocol"
 version = "0.1.0"
-source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=9259c677a84ac075392e264b93b6573a180cefcf#9259c677a84ac075392e264b93b6573a180cefcf"
+source = "git+https://github.com/CKBCID/ckb-common-intention-dispatcher?rev=d27bff1b8ef55d63ccf811735ebf725052cb4e2f#d27bff1b8ef55d63ccf811735ebf725052cb4e2f"
 dependencies = [
  "serde",
  "serde_molecule",
