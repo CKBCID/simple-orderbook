@@ -60,7 +60,11 @@ export function scriptHash(script: Script) {
 }
 
 export function sameScript(a: Script, b: Script) {
-  return a.code_hash === b.code_hash && a.hash_type === b.hash_type && a.args === b.args
+  return (
+    a.code_hash.toLowerCase() === b.code_hash.toLowerCase() &&
+    a.hash_type === b.hash_type &&
+    a.args.toLowerCase() === b.args.toLowerCase()
+  )
 }
 
 type Method =
@@ -71,6 +75,7 @@ type Method =
   | 'get_transaction'
   | 'get_header'
   | 'get_header_by_number'
+  | 'get_tip_header'
 
 // Keep cancellation scoped to a single read, including every page and parent transaction.
 export function ckbRpc(url: string, signal: AbortSignal) {

@@ -27,8 +27,8 @@ use ckb_std::ckb_types::prelude::*;
 use serde::{Deserialize, Serialize};
 use simple_orderbook_policy::{
     fee_from_tx_molecule_len, occupied_capacity_shannons, packed_script_args_len, plan_settlement,
-    OrderbookState, ProcessLockArgs, SettleInput, SettlementOutput, SettlementPlan, TradingPair,
-    CKB_TYPE_HASH, FEE_RATE_DEFAULT_PERMILLE,
+    OrderbookState, ProcessLockArgs, SettleInput, SettlementOutput, SettlementPlan, CKB_TYPE_HASH,
+    FEE_RATE_DEFAULT_PERMILLE,
 };
 
 /// Max Intentions the sequencer may feed this round.
@@ -61,9 +61,11 @@ fn decode_context(bytes: &[u8]) -> core::result::Result<RoundContext, ProcessErr
 
 /// SSRI handler for `Process.init_state`.
 ///
-/// A canonical [`OrderbookState`] overrides the testnet market. Other input
-/// is an opaque instance salt (possibly empty). The salt distinguishes locks
-/// but must not change the asset or fee recipient.
+/// A canonical [`OrderbookState`] is accepted only when it round-trips
+/// byte-for-byte. Other input (including empty stdin and a bare instance
+/// salt) selects the generic default: 25-block timeout, no trading pairs,
+/// empty fee lock, and a 3‰ fee. Testnet markets must be supplied as
+/// canonical state bytes.
 /// Stdout: **only** the initial Process state cell data.
 pub fn init_state_handler(
     _src: &SsriSource,
@@ -81,29 +83,14 @@ pub fn init_state_handler(
 }
 
 fn default_state() -> Result<OrderbookState, ProcessError> {
-    // Testnet deployment owner's secp256k1 lock receives the token fees.
-    let xudt_fee_lock = cid_protocol::Script {
-        code_hash: [
-            0x9b, 0xd7, 0xe0, 0x6f, 0x3e, 0xcf, 0x4b, 0xe0, 0xf2, 0xfc, 0xd2, 0x18, 0x8b, 0x23,
-            0xf1, 0xb9, 0xfc, 0xc8, 0x8e, 0x5d, 0x4b, 0x65, 0xa8, 0x63, 0x7b, 0x17, 0x72, 0x3b,
-            0xbd, 0xa3, 0xcc, 0xe8,
-        ],
-        hash_type: cid_protocol::SCRIPT_HASH_TYPE_TYPE,
-        args: alloc::vec![
-            0x94, 0x0f, 0x04, 0xac, 0xe4, 0xba, 0x9f, 0x2e, 0x59, 0xef, 0x1a, 0x1a, 0xf6, 0xf9,
-            0x9d, 0x9e, 0xea, 0x25, 0xca, 0x8d
-        ],
-    };
     Ok(OrderbookState {
         timeout_blocks: 25,
-        xudt_fee_lock,
-        pairs: simple_orderbook_policy::TESTNET_QUOTES
-            .into_iter()
-            .map(|quote| TradingPair {
-                base: CKB_TYPE_HASH,
-                quote,
-            })
-            .collect(),
+        xudt_fee_lock: cid_protocol::Script {
+            code_hash: [0u8; 32],
+            hash_type: 0,
+            args: Vec::new(),
+        },
+        pairs: Vec::new(),
         fee_rate_permille: FEE_RATE_DEFAULT_PERMILLE,
     })
 }

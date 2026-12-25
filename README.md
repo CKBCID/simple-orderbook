@@ -68,11 +68,14 @@ cargo test --locked -p simple-orderbook-tests partial_fill_preserves_priority_an
 
 ## Testnet market
 
-The current [`Process.init_state`](contracts/simple_orderbook/src/ssri.rs)
-initializes four markets for empty input or an ordinary instance salt.
-All use CKB as the base (32 zero bytes). The price is quoted in tokens
-per CKB, scaled by `10^8`. Token identity and precision come from the
-[full type script hash](crates/simple-orderbook-policy/src/price.rs).
+[`Process.init_state`](contracts/simple_orderbook/src/ssri.rs) writes the
+generic default for empty input or an ordinary instance salt: a 25-block
+timeout, no trading pairs, and a 3‰ fee. The live four-market State was
+created from a canonical [`OrderbookState`](crates/simple-orderbook-policy/src/state.rs).
+All four markets use CKB as the base (32 zero bytes). The price is quoted
+in tokens per CKB, scaled by `10^8`. Token identity and precision come from
+the [full type script hash](crates/simple-orderbook-policy/src/price.rs).
+Unknown type hashes are rejected rather than treated as 18-decimal tokens.
 
 | Market | Token decimals | Quote type script hash |
 |---|---:|---|
@@ -91,9 +94,9 @@ retain 18 decimals.
 The timeout is 25 blocks and the trading fee is 3‰. The xUDT fee recipient
 is the original deployment owner's lock
 `ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqv5puz2ee96nuh9nmc6rtm0n8v7agju4rgdmxlnk`.
-A canonical [`OrderbookState`](crates/simple-orderbook-policy/src/state.rs)
-overrides the defaults. Creation does not issue tokens. Verify preserves
-the configuration on every spend.
+Pass those pairs and that fee lock as canonical State bytes when creating a
+matching instance. Creation does not issue tokens. Verify preserves the
+configuration on every spend.
 
 With CLI 0.1.9 the initial State Cell has 10 CKB above occupied capacity.
 The default xUDT fee Cell alone requires 142 CKB. When capacity is too low,
@@ -155,6 +158,12 @@ The binary is written to `build/release/simple_orderbook`. Run `make test`
 for the host policy tests. Run `make test-e2e` for the offline suite, which
 builds the contract first. To select a specific compiler, use
 `make build CLANG=clang-18`.
+
+A local rebuild is not expected to match the deployed
+[Orderbook v0.1.1](https://testnet.explorer.nervos.org/transaction/0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd)
+data hash unless it uses the same Rust and Clang versions as that deploy.
+The TYPE_ID code hash stays the on-chain identity; compare a new binary
+against a fresh deploy, not against the historical data hash.
 
 The offline suite runs the Orderbook Process and the real xUDT script in
 CKB-VM. The [fixture](tests/src/fixture.rs) normally uses an always-success

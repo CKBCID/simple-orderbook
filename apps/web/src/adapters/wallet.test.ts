@@ -146,7 +146,9 @@ async function fixture(pay: OrderRequest['pay'], token = quote) {
             }
           : method === 'get_indexer_tip'
             ? { block_number: ccc.numToHex(chain.tip), block_hash: hash('ee') }
-            : {
+            : method === 'get_tip_header'
+              ? { number: ccc.numToHex(chain.tip), hash: hash('ee') }
+              : {
                 objects:
                   script.code_hash === deployment.codeHash
                     ? [state]

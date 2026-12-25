@@ -9,6 +9,7 @@ interface WalletControls {
   connected: boolean
   connecting: boolean
   failed: boolean
+  failReason?: string
 }
 export const WalletContext = createContext<WalletControls | null>(null)
 export function useWallet() {

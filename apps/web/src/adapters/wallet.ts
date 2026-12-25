@@ -83,12 +83,9 @@ export async function createTradingWallet(
   const owner = await signer.getRecommendedAddressObj()
   const address = owner.toString()
   function checkActive() {
-    if (
-      !active() ||
-      signer.client !== client ||
-      owner.prefix !== 'ckt' ||
-      owner.script.hashType === 'data2'
-    )
+    if (owner.script.hashType === 'data2')
+      throw new Error('This wallet lock is unsupported. Connect a secp256k1 or other data1 CKB wallet.')
+    if (!active() || signer.client !== client || owner.prefix !== 'ckt')
       throw new Error('Unsupported or disconnected wallet')
   }
   async function checkAccount() {

@@ -50,13 +50,62 @@ pub const XUDT_DECIMALS: u32 = 18;
 /// All-zero type hash means CKB in a trading pair.
 pub const CKB_TYPE_HASH: [u8; 32] = [0u8; 32];
 
+/// Decimal places for a known asset type hash.
+///
+/// CKB and the four registered testnet quotes use 8. Any other hash is
+/// unknown here: callers must not invent a precision. Legacy Data1 markets
+/// keep 18 decimals only when [`decimals_of_live_asset`] sees the official
+/// Data1 type script on the live Intention.
 #[inline]
-pub fn decimals_of(type_hash: &[u8; 32]) -> u32 {
+pub fn decimals_of(type_hash: &[u8; 32]) -> Option<u32> {
     if type_hash == &CKB_TYPE_HASH || TESTNET_QUOTES.contains(type_hash) {
-        CKB_DECIMALS
+        Some(CKB_DECIMALS)
     } else {
-        XUDT_DECIMALS
+        None
     }
+}
+
+/// Resolve decimals for a live Intention asset.
+///
+/// Known hashes use [`decimals_of`]. An otherwise unknown hash is accepted
+/// as 18-decimal xUDT only when `type_script` is the official Data1
+/// deployment. Unknown TYPE_ID tokens and unreadable scripts return `None`.
+pub fn decimals_of_live_asset(type_hash: &[u8; 32], type_script: Option<&[u8]>) -> Option<u32> {
+    if let Some(decimals) = decimals_of(type_hash) {
+        return Some(decimals);
+    }
+    if type_script.is_some_and(is_legacy_data1_xudt) {
+        Some(XUDT_DECIMALS)
+    } else {
+        None
+    }
+}
+
+/// True when packed molecule `Script` bytes are the official Data1 xUDT.
+pub fn is_legacy_data1_xudt(type_script: &[u8]) -> bool {
+    let Some((code_hash, hash_type)) = packed_script_identity(type_script) else {
+        return false;
+    };
+    hash_type == cid_protocol::SCRIPT_HASH_TYPE_DATA1 && code_hash == cid_protocol::XUDT_CODE_HASH
+}
+
+fn packed_script_identity(bytes: &[u8]) -> Option<([u8; 32], u8)> {
+    if bytes.len() < 53 {
+        return None;
+    }
+    let total = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    if total != bytes.len() {
+        return None;
+    }
+    let code_off = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let hash_off = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let args_off = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    if code_off != 16 || hash_off != 48 || args_off != 49 || bytes.len() < args_off + 4 {
+        return None;
+    }
+    let mut code_hash = [0u8; 32];
+    code_hash.copy_from_slice(&bytes[code_off..hash_off]);
+    Some((code_hash, bytes[hash_off]))
 }
 
 #[inline]
@@ -212,5 +261,13 @@ mod tests {
         // price such that conversion leaves remainder
         let q = quote_min_for_base_min(3, 1, 0, 0).unwrap(); // 3*1/1e8 = 0
         assert_eq!(q, 0);
+    }
+
+    #[test]
+    fn decimals_reject_unknown_type_hashes() {
+        assert_eq!(decimals_of(&CKB_TYPE_HASH), Some(CKB_DECIMALS));
+        assert_eq!(decimals_of(&TESTNET_QUOTES[0]), Some(CKB_DECIMALS));
+        assert_eq!(decimals_of(&[0x11; 32]), None);
+        assert_eq!(decimals_of_live_asset(&[0x11; 32], None), None);
     }
 }

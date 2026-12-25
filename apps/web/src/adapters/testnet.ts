@@ -138,9 +138,9 @@ async function discover(
   for (const cell of states) {
     const { lock, type } = cell.output
     if (
-      lock.code_hash !== processLock.code_hash ||
+      lock.code_hash.toLowerCase() !== processLock.code_hash.toLowerCase() ||
       lock.hash_type !== processLock.hash_type ||
-      !lock.args.startsWith(processLock.args) ||
+      !lock.args.toLowerCase().startsWith(processLock.args.toLowerCase()) ||
       !isTypeId(type)
     )
       continue
@@ -193,13 +193,20 @@ function sameTip(a: Tip, b: Tip) {
 
 function balances(cells: Cell[], watch: Script, market: Market) {
   const result = { CKB: 0n, xUDT: 0n }
+  let ckbCapacity = 0n
   for (const cell of cells) {
     if (!sameScript(cell.output.lock, watch)) continue
+    ckbCapacity += quantity(cell.output.capacity)
     if (cell.output.type === null && cell.output_data === '0x')
       result.CKB += quantity(cell.output.capacity)
     else result.xUDT += tokenAmount(cell, market.quoteTypeHash)
   }
-  return result
+  return { balances: result, ckbCapacity }
+}
+
+async function judgeHeight(rpc: Rpc) {
+  const header = await rpc.call<{ number: string }>('get_tip_header')
+  return quantity(header.number)
 }
 
 async function readBook(
@@ -314,8 +321,9 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
         readOnly: false,
         account: {
           address: wallet.address,
-          balances: funds,
-          ...wallet.funding(market, funds),
+          balances: funds.balances,
+          ckbCapacity: funds.ckbCapacity,
+          ...wallet.funding(market, funds.balances),
           orders: [],
           ordersStatus: 'loading',
           trades: [],
@@ -385,11 +393,13 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
         code.cidCodeHash === cidCodeHash &&
         market.processTypeHash === deployment.stateTypeHash &&
         tokenFor(market.quoteTypeHash).testnetType
+      const walletFunds = watch ? balances(walletCells, watch, market) : undefined
       const account: Account | null =
-        address && watch
+        address && watch && walletFunds
           ? {
               address,
-              balances: balances(walletCells, watch, market),
+              balances: walletFunds.balances,
+              ckbCapacity: walletFunds.ckbCapacity,
               maxPay: { CKB: 0n, xUDT: 0n },
               orders: orders.filter((o) => o.mine),
               trades: [],
@@ -399,8 +409,10 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
           : null
       if (walletEnabled && wallet && account) {
         Object.assign(account, wallet.funding(market, account.balances))
+        // CID timeout_burn uses the tip header as the judge height, not the indexer tip.
+        const judge = await judgeHeight(rpc)
         for (const order of account.orders) {
-          const blocks = order.confirmationBlock + market.timeoutBlocks - tip
+          const blocks = order.confirmationBlock + market.timeoutBlocks - judge
           if (blocks > 0n) order.blocksUntilCancel = blocks
           else order.cancelRoute = 'timeout_burn'
         }

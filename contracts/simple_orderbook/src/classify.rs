@@ -80,27 +80,20 @@ pub fn classify_live_intention_excluding(
     data: &[u8],
     process_lock_code_hash: Option<&[u8; 32]>,
 ) -> i8 {
-    // Only these four TYPE_ID tokens have a defined precision here. Never
-    // interpret an unregistered token on the same deployment as 18 decimals.
-    if let Some(script) = type_script {
-        if u8::from(script.hash_type()) == cid_protocol::SCRIPT_HASH_TYPE_TYPE {
-            let hash: [u8; 32] = script.calc_script_hash().unpack();
-            if !simple_orderbook_policy::TESTNET_QUOTES.contains(&hash) {
-                return FILTER_UNSUPPORTED_ASSET;
-            }
-        }
-    }
     let cid_lock = packed_to_cid_script(lock);
     let typ = type_script.map(|t| {
         let code_hash: [u8; 32] = t.code_hash().unpack();
         let hash_type: u8 = t.hash_type().into();
-        (code_hash, hash_type)
+        let hash: [u8; 32] = t.calc_script_hash().unpack();
+        (code_hash, hash_type, hash)
     });
-    let typ_ref = typ.as_ref().map(|(h, ht)| (h, *ht));
+    let typ_ref = typ.as_ref().map(|(h, ht, _)| (h, *ht));
+    let type_hash = typ.as_ref().map(|(_, _, hash)| hash);
     classify_intention_excluding_process_lock(
         &cid_lock,
         capacity,
         typ_ref,
+        type_hash,
         data,
         process_lock_code_hash,
     )

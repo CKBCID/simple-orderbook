@@ -259,10 +259,11 @@ export function TradingApp({
       {wallet?.failed ? (
         <section className="market-update" role="alert">
           <span>
-            {t(
-              '钱包连接失败，请检查测试网和钱包地址。',
-              'Connection failed. Check the testnet and wallet address.',
-            )}
+            {wallet.failReason ||
+              t(
+                '钱包连接失败，请检查测试网和钱包地址。',
+                'Connection failed. Check the testnet and wallet address.',
+              )}
           </span>
           <button onClick={wallet.disconnect}>{t('断开连接', 'Disconnect')}</button>
         </section>

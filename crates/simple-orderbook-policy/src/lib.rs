@@ -31,10 +31,10 @@ pub use payload::{
     decode_payload_v0, encode_payload_v0, PayloadV0, TargetAsset, ORDERBOOK_PAYLOAD_VERSION,
 };
 pub use price::{
-    apply_fee_permille, base_min_for_quote_min, decimals_of, display_price_to_quote_min,
-    min_to_display_price, net_after_fee, price_within_slippage, quote_min_for_base_min,
-    type_hash_of_target, CKB_DECIMALS, CKB_TYPE_HASH, PRICE_SCALE, TESTNET_QUOTES,
-    TESTNET_XUDT_CODE_HASH, XUDT_DECIMALS,
+    apply_fee_permille, base_min_for_quote_min, decimals_of, decimals_of_live_asset,
+    display_price_to_quote_min, is_legacy_data1_xudt, min_to_display_price, net_after_fee,
+    price_within_slippage, quote_min_for_base_min, type_hash_of_target, CKB_DECIMALS,
+    CKB_TYPE_HASH, PRICE_SCALE, TESTNET_QUOTES, TESTNET_XUDT_CODE_HASH, XUDT_DECIMALS,
 };
 pub use settle::{
     packed_script_args_len, plan_settlement, SettleInput, SettlementOutput, SettlementPlan,
@@ -197,6 +197,7 @@ pub fn classify_intention_excluding_process_lock(
     _lock: &CidScript,
     _capacity: u64,
     type_script: Option<(&[u8; 32], u8)>,
+    type_hash: Option<&[u8; 32]>,
     data: &[u8],
     _process_lock_code_hash: Option<&[u8; 32]>,
 ) -> i8 {
@@ -211,7 +212,15 @@ pub fn classify_intention_excluding_process_lock(
         Some((code_hash, hash_type)) => {
             let testnet = hash_type == cid_protocol::SCRIPT_HASH_TYPE_TYPE
                 && *code_hash == TESTNET_XUDT_CODE_HASH;
-            if !testnet && !is_standard_xudt(code_hash, hash_type) {
+            if testnet {
+                // Only the four registered TYPE_ID quotes have a defined
+                // precision. An unregistered token on the same deployment
+                // is not a Data1 18-decimal market.
+                match type_hash {
+                    Some(hash) if TESTNET_QUOTES.contains(hash) => {}
+                    _ => return FILTER_UNSUPPORTED_ASSET,
+                }
+            } else if !is_standard_xudt(code_hash, hash_type) {
                 return FILTER_UNSUPPORTED_ASSET;
             }
             if parse_xudt_amount(data).unwrap_or(0) == 0 {
@@ -231,12 +240,14 @@ pub fn classify_intention_excluding_process_lock(
 pub fn classify_order_from_cid_args(
     args: &CidArgs,
     type_script: Option<(&[u8; 32], u8)>,
+    type_hash: Option<&[u8; 32]>,
     data: &[u8],
 ) -> i8 {
     let asset_ok = classify_intention_excluding_process_lock(
         &args.entry.user_lock,
         0,
         type_script,
+        type_hash,
         data,
         None,
     );

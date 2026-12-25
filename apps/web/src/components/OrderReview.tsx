@@ -65,8 +65,8 @@ export function OrderReview({
     snapshot.feePermille !== request.feePermille ||
     request.amount > review.maxPay ||
     request.amount > account.maxPay[request.pay] ||
-    // Live bids can reuse capacity in xUDT inputs. The SDK verifies all inputs again.
-    (ready && !snapshot.walletEnabled && review.debit.CKB > account.balances.CKB) ||
+    (ready &&
+      review.debit.CKB > (account.ckbCapacity ?? account.balances.CKB)) ||
     (ready && review.debit.xUDT > account.balances.xUDT)
   const warning =
     stale || changed

@@ -66,13 +66,15 @@ the sequencer can pass stdout through unchanged.
 - **stdin:** a canonically encoded `OrderbookState` table
   (`timeout_blocks`, `xudt_fee_lock`, `pairs`, `fee_rate_permille`) — accepted
   only when it round-trips byte-for-byte. Other successfully read input
-  (including empty stdin and a bare `instance_salt`) selects the testnet
-  defaults. A read error or input over 64 KiB returns `ReadFailed`.
+  (including empty stdin and a bare `instance_salt`) selects the generic
+  default. A read error or input over 64 KiB returns `ReadFailed`.
 - **stdout:** initial Process **state cell data only** (no lock/type)
-- **Testnet defaults** are CKB / DOSOPEOPLE, STT, BTTT and ABC in that order,
-  a 25-block timeout and a 3‰ fee. The original deployment owner's secp256k1
-  lock receives token fees. Use the [full token hashes](README.md#testnet-market)
-  to identify these 8-decimal markets. Reject unknown tokens from the testnet
+- **Default state:** `timeout_blocks = 25` (~5 min), **no trading pairs**,
+  empty fee lock, `fee_rate_permille = 3`. With no pairs nothing settles, so
+  configure the state cell before expecting any match. The live four-market
+  testnet State was created from canonical bytes for CKB / DOSOPEOPLE, STT,
+  BTTT and ABC. Use the [full token hashes](README.md#testnet-market) to
+  identify these 8-decimal markets. Reject unknown tokens from the testnet
   xUDT TYPE_ID. Legacy Data1 markets keep 18 decimals. Update `price.rs`,
   `apps/web/src/domain/tokens.ts`, guest tests and web fixtures together.
 - `cid process state create` runs the deployed binary in an embedded CKB-VM.

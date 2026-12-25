@@ -26,7 +26,11 @@ function ConnectedApp({ onLanguageChange }: { onLanguageChange: (language: Langu
   }, [selectedSigner])
   const { open, disconnect } = ccc.useCcc()
   const [stage, setStage] = useState<Stage>('address')
-  const [connection, setConnection] = useState<{ signer: ccc.Signer; wallet?: TradingWallet }>()
+  const [connection, setConnection] = useState<{
+    signer: ccc.Signer
+    wallet?: TradingWallet
+    failReason?: string
+  }>()
   useLayoutEffect(() => {
     let active = true
     setConnection(undefined)
@@ -45,8 +49,12 @@ function ConnectedApp({ onLanguageChange }: { onLanguageChange: (language: Langu
             setConnection({ signer, wallet })
           }
         },
-        () => {
-          if (active) setConnection({ signer })
+        (error: unknown) => {
+          if (active)
+            setConnection({
+              signer,
+              failReason: error instanceof Error ? error.message : undefined,
+            })
         },
       )
     }
@@ -71,6 +79,7 @@ function ConnectedApp({ onLanguageChange }: { onLanguageChange: (language: Langu
         connected: !!wallet,
         connecting: !!signer && connection?.signer !== signer,
         failed: !!signer && connection?.signer === signer && !wallet,
+        failReason: connection?.signer === signer ? connection?.failReason : undefined,
       }}
     >
       <App adapter={adapter} onLanguageChange={onLanguageChange} />

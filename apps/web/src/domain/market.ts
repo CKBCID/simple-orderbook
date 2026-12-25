@@ -129,6 +129,8 @@ export interface Trade {
 export interface Account {
   address: string
   balances: Balances
+  // Total CKB capacity in watched Cells, including capacity locked with xUDT.
+  ckbCapacity?: bigint
   // Spendable after reserving enough CKB for a new Intention and network fee.
   maxPay: Balances
   // Occupied shannons for the fixed-width order Cell, keyed by the asset sold.

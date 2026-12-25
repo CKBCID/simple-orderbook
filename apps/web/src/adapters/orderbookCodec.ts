@@ -40,8 +40,9 @@ function uint(bytes: Uint8Array, width: number) {
 
 // serde_molecule encodes pairs as a DynVec of TradingPair tables.
 export function decodeState(data: string) {
-  const [timeout, feeLock, pairs, fee] = table(hexToBytes(data), 4)
-  hashTypeName(decodeScript(feeLock).hashType)
+  const [timeout, feeLock, pairs, feeRate] = table(hexToBytes(data), 4)
+  const fee = decodeScript(feeLock)
+  hashTypeName(fee.hashType)
   const quotes = new Set<string>()
   const entries = disassembleTable(pairs)
   for (const pair of entries) {
@@ -50,7 +51,8 @@ export function decodeState(data: string) {
   }
   return {
     timeoutBlocks: uint(timeout, 8),
-    feePermille: Number(uint(fee, 1)),
+    feePermille: Number(uint(feeRate, 1)),
+    feeLock: scriptToJson(fee),
     pairCount: entries.length,
     quotes: [...quotes],
   }
@@ -74,8 +76,8 @@ export function tokenAmount(cell: Cell, quote: string) {
   const type = cell.output.type
   if (!type) return 0n
   const matches = tokenFor(quote).testnetType
-    ? type.code_hash === testnetXudt && type.hash_type === 'type'
-    : type.code_hash === XUDT && type.hash_type === 'data1'
+    ? type.code_hash.toLowerCase() === testnetXudt && type.hash_type === 'type'
+    : type.code_hash.toLowerCase() === XUDT && type.hash_type === 'data1'
   if (!matches || scriptHash(type) !== quote) return 0n
   const data = hexToBytes(cell.output_data)
   return data.length < 16 ? 0n : uint(data.subarray(0, 16), 16)
@@ -121,10 +123,11 @@ export function decodeOrder(
 ): DecodedOrder | null {
   try {
     const { lock, type } = cell.output
-    if (lock.code_hash !== cid.code_hash || lock.hash_type !== cid.hash_type) return null
+    if (lock.code_hash.toLowerCase() !== cid.code_hash.toLowerCase() || lock.hash_type !== cid.hash_type)
+      return null
     const args = hexToBytes(lock.args)
     const { entry, processTypeHash } = decodeCidArgs(args)
-    if (bytesToHex(processTypeHash) !== market.processTypeHash) return null
+    if (bytesToHex(processTypeHash).toLowerCase() !== market.processTypeHash.toLowerCase()) return null
     const owner = scriptToJson(entry.userLock)
     const [version, target, limit, slippage, sequence, time] = table(entry.payload.data, 6)
     const price = uint(limit, 16)

@@ -28,8 +28,9 @@ use ckb_cinnabar_calculator::{
     CalculatorError, TransactionCalculator,
 };
 use simple_orderbook_policy::{
-    decode_state, fee_from_tx_molecule_len, occupied_capacity_shannons, parse_xudt_amount,
-    PayloadV0, TargetAsset, PRICE_SCALE,
+    decode_state, encode_state, fee_from_tx_molecule_len, occupied_capacity_shannons,
+    parse_xudt_amount, OrderbookState, PayloadV0, TargetAsset, TradingPair, CKB_TYPE_HASH,
+    FEE_RATE_DEFAULT_PERMILLE, PRICE_SCALE,
 };
 
 use crate::fixture::{guest_binary, Scenario, BID_AMOUNT, CKB, GUEST_CONTRACT, XUDT_CONTRACT};
@@ -243,8 +244,36 @@ fn pack_fee_lock(lock: &cid_protocol::Script) -> Script {
         .build()
 }
 
+fn four_market_state() -> Vec<u8> {
+    let fee_lock = cid_protocol::Script {
+        code_hash: [
+            0x9b, 0xd7, 0xe0, 0x6f, 0x3e, 0xcf, 0x4b, 0xe0, 0xf2, 0xfc, 0xd2, 0x18, 0x8b, 0x23,
+            0xf1, 0xb9, 0xfc, 0xc8, 0x8e, 0x5d, 0x4b, 0x65, 0xa8, 0x63, 0x7b, 0x17, 0x72, 0x3b,
+            0xbd, 0xa3, 0xcc, 0xe8,
+        ],
+        hash_type: cid_protocol::SCRIPT_HASH_TYPE_TYPE,
+        args: vec![
+            0x94, 0x0f, 0x04, 0xac, 0xe4, 0xba, 0x9f, 0x2e, 0x59, 0xef, 0x1a, 0x1a, 0xf6, 0xf9,
+            0x9d, 0x9e, 0xea, 0x25, 0xca, 0x8d,
+        ],
+    };
+    encode_state(&OrderbookState {
+        timeout_blocks: 25,
+        xudt_fee_lock: fee_lock,
+        pairs: TESTNET_TOKENS
+            .iter()
+            .map(|(args, _)| TradingPair {
+                base: CKB_TYPE_HASH,
+                quote: testnet_xudt(args).calc_script_hash().unpack(),
+            })
+            .collect(),
+        fee_rate_permille: FEE_RATE_DEFAULT_PERMILLE,
+    })
+    .expect("encode four-market state")
+}
+
 #[test]
-fn init_state_empty_and_cli_salt_select_the_same_four_ckb_markets() {
+fn init_state_empty_and_cli_salt_select_the_same_generic_default() {
     let guest = guest_binary();
     // 16-byte instance salt from the original testnet State Cell.
     let salt = [
@@ -259,12 +288,26 @@ fn init_state_empty_and_cli_salt_select_the_same_four_ckb_markets() {
     let state = decode_state(&data).unwrap();
     assert_eq!(state.timeout_blocks, 25);
     assert_eq!(state.fee_rate_permille, 3);
+    assert!(state.pairs.is_empty());
+    assert_eq!(state.xudt_fee_lock.code_hash, [0u8; 32]);
+    assert!(state.xudt_fee_lock.args.is_empty());
+}
+
+#[test]
+fn init_state_canonical_four_market_stdin_round_trips() {
+    let guest = guest_binary();
+    let data = four_market_state();
+    assert_eq!(
+        call_ssri_method(&guest, "Process.init_state", &data).unwrap(),
+        data
+    );
+    let state = decode_state(&data).unwrap();
     assert_eq!(state.pairs.len(), TESTNET_TOKENS.len());
     for (pair, (args, quote)) in state.pairs.iter().zip(TESTNET_TOKENS) {
-        assert_eq!(pair.base, simple_orderbook_policy::CKB_TYPE_HASH);
+        assert_eq!(pair.base, CKB_TYPE_HASH);
         assert_eq!(format!("{:#x}", Byte32::from(pair.quote)), quote);
         assert_eq!(testnet_xudt(args).calc_script_hash().as_slice(), pair.quote);
-        assert_eq!(simple_orderbook_policy::decimals_of(&pair.quote), 8);
+        assert_eq!(simple_orderbook_policy::decimals_of(&pair.quote), Some(8));
     }
     let fee_lock = pack_fee_lock(&state.xudt_fee_lock);
     assert_eq!(
@@ -275,8 +318,9 @@ fn init_state_empty_and_cli_salt_select_the_same_four_ckb_markets() {
 
 fn testnet_scenario(args: &str) -> Scenario {
     let mut scenario = Scenario::build();
+    let data = four_market_state();
     scenario.state_cell.data =
-        call_ssri_method(&scenario.guest, "Process.init_state", &[]).unwrap();
+        call_ssri_method(&scenario.guest, "Process.init_state", &data).unwrap();
     scenario.xudt_type = testnet_xudt(args);
     scenario.xudt_type_hash = scenario.xudt_type.calc_script_hash().unpack();
     scenario.with_amounts(crate::fixture::ASK_AMOUNT, 100_000_000)

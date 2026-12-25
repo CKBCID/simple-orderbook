@@ -1,10 +1,19 @@
 import { ccc } from '@ckb-ccc/core'
-import { decodeCidArgs, hexToBytes, scriptToJson } from '@ckb-cid/intention'
-import { expect, it, vi } from 'vitest'
+import {
+  assembleTable,
+  createCidArgs,
+  decodeCidArgs,
+  disassembleTable,
+  encodeCidArgsHex,
+  hexToBytes,
+  scriptToJson,
+} from '@ckb-cid/intention'
+import { beforeEach, expect, it, vi } from 'vitest'
 import vectors from '../../../../tests/fixtures/ccc-testnet.txt?raw'
-import { point, scriptHash, type Cell, type Rpc } from './ckb'
+import { point, quantity, scriptHash, type Cell, type Rpc } from './ckb'
+import { encodeOrderPayload } from './orderbookCodec'
 import { type Transaction } from './residuals'
-import { readSettlements } from './settlements'
+import { clearSettlementHistoryCache, MAX_HISTORY_ROUNDS, readSettlements } from './settlements'
 import { cidCodeHash, deployment } from './testnet'
 
 const hash = (byte: string) => '0x' + byte.repeat(32)
@@ -31,6 +40,7 @@ const owner = (cell: Cell) =>
 const state = cells[0]
 const selected = { txHash: hash('ab'), index: 0 }
 const stamp = Date.UTC(2026, 0, 3)
+beforeEach(() => clearSettlementHistoryCache())
 function fixture(pair = 0) {
   const ask = cells[1 + pair * 2],
     bid = cells[2 + pair * 2]
@@ -147,4 +157,160 @@ it('distinguishes a State with no settlements from incomplete history or a misma
   await expect(read()).rejects.toThrow()
   txs.delete(bid.out_point.tx_hash)
   await expect(read()).rejects.toThrow()
+})
+
+const tokenData = (amount: bigint) => ccc.hexFrom(ccc.numLeToBytes(amount, 16))
+const occupied = (cell: Pick<Cell, 'output' | 'output_data'>) => {
+  const typeBytes = cell.output.type ? 33 + hexToBytes(cell.output.type.args).length : 0
+  return (
+    BigInt(8 + 33 + hexToBytes(cell.output.lock.args).length + typeBytes + hexToBytes(cell.output_data).length) *
+    100000000n
+  )
+}
+
+function rewriteOrder(cell: Cell, amount: bigint, out: string, residualSeq = 0n, orderTime = 0n) {
+  const decoded = decodeCidArgs(hexToBytes(cell.output.lock.args))
+  const side = cell.output.type ? 'xUDT' : 'CKB'
+  const payload = encodeOrderPayload(
+    { pay: side, price: 100000000n, slippageBps: 50 },
+    scriptHash(cell.output.type ?? cells[2].output.type!),
+  )
+  const fields = disassembleTable(payload)
+  const seq = new Uint8Array(8)
+  const time = new Uint8Array(8)
+  new DataView(seq.buffer).setBigUint64(0, residualSeq, true)
+  new DataView(time.buffer).setBigUint64(0, orderTime, true)
+  const args = encodeCidArgsHex(
+    createCidArgs({
+      processTypeHash: decoded.processTypeHash,
+      userLock: decoded.entry.userLock,
+      payloadData: assembleTable([fields[0], fields[1], fields[2], fields[3], seq, time]),
+    }),
+  )
+  const next: Cell = {
+    ...cell,
+    out_point: { tx_hash: out, index: '0x0' },
+    output: { ...cell.output, lock: { ...cell.output.lock, args } },
+    output_data: cell.output.type ? tokenData(amount) : '0x',
+  }
+  if (!cell.output.type) next.output.capacity = ccc.numToHex(occupied(next) + amount)
+  else next.output.capacity = cell.output.capacity
+  return next
+}
+
+function paymentCell(order: Cell, amount: bigint, hash: string, index: number): Cell {
+  const owner = scriptToJson(decodeCidArgs(hexToBytes(order.output.lock.args)).entry.userLock)
+  const ask = !order.output.type
+  const output = {
+    lock: owner,
+    type: ask ? order.output.type ?? cells[2].output.type : null,
+    capacity: '0x0',
+  }
+  const output_data = ask ? tokenData(amount) : '0x'
+  const cell: Cell = {
+    out_point: { tx_hash: hash, index: '0x' + index.toString(16) },
+    block_number: '0x400',
+    output,
+    output_data,
+  }
+  cell.output.capacity = ccc.numToHex(occupied(cell) + (ask ? 0n : amount))
+  return cell
+}
+
+it('reads every fill when one ask matches two bids', async () => {
+  const { ask, bid, txs, read } = fixture()
+  const quote = scriptHash(bid.output.type!)
+  const wideAsk = rewriteOrder(ask, 200000000n, hash('c1'))
+  const firstBid = rewriteOrder(bid, 100000000n, hash('c2'))
+  const secondBid = rewriteOrder(bid, 100000000n, hash('c3'))
+  for (const cell of [wideAsk, firstBid, secondBid]) {
+    txs.set(cell.out_point.tx_hash, {
+      tx_status: { status: 'committed', block_number: cell.block_number, block_hash: hash('ac') },
+      transaction: { hash: cell.out_point.tx_hash, inputs: [], outputs: [cell.output], outputs_data: [cell.output_data] },
+    })
+  }
+  const askPay = paymentCell(wideAsk, 200000000n, selected.txHash, 1)
+  const bidPay1 = paymentCell(firstBid, 99700000n, selected.txHash, 2)
+  const bidPay2 = paymentCell(secondBid, 99700000n, selected.txHash, 3)
+  txs.set(selected.txHash, {
+    tx_status: { status: 'committed', block_number: '0x400', block_hash: hash('ac') },
+    transaction: {
+      hash: selected.txHash,
+      inputs: [state, wideAsk, firstBid, secondBid].map((cell) => ({ previous_output: cell.out_point })),
+      outputs: [state.output, askPay.output, bidPay1.output, bidPay2.output],
+      outputs_data: [state.output_data, askPay.output_data, bidPay1.output_data, bidPay2.output_data],
+    },
+  })
+  const fills = await read(owner(wideAsk), selected, quote)
+  expect(fills).toHaveLength(2)
+  expect(fills.map((fill) => fill.size)).toEqual([100000000n, 100000000n])
+  expect(fills.every((fill) => fill.quote === 100000000n && fill.fee === 0n)).toBe(true)
+})
+
+it('reconciles a residual remainder and a collected fee Cell', async () => {
+  const { ask, bid, txs, read } = fixture()
+  const quote = scriptHash(bid.output.type!)
+  const wideAsk = rewriteOrder(ask, 200000000n, hash('d1'))
+  const oneBid = rewriteOrder(bid, 100000000n, hash('d2'))
+  for (const cell of [wideAsk, oneBid]) {
+    txs.set(cell.out_point.tx_hash, {
+      tx_status: { status: 'committed', block_number: cell.block_number, block_hash: hash('ac') },
+      transaction: { hash: cell.out_point.tx_hash, inputs: [], outputs: [cell.output], outputs_data: [cell.output_data] },
+    })
+  }
+  const residual = rewriteOrder(wideAsk, 100000000n, selected.txHash, 1n, quantity(wideAsk.block_number))
+  residual.out_point = { tx_hash: selected.txHash, index: '0x3' }
+  residual.block_number = '0x400'
+  const askPay = paymentCell(wideAsk, 99700000n, selected.txHash, 1)
+  const bidPay = paymentCell(oneBid, 99700000n, selected.txHash, 2)
+  const feeLock = {
+    code_hash: '0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8',
+    hash_type: 'type' as const,
+    args: '0x940f04ace4ba9f2e59ef1a1af6f99d9eea25ca8d',
+  }
+  const fee: Cell = {
+    out_point: { tx_hash: selected.txHash, index: '0x4' },
+    block_number: '0x400',
+    output: { lock: feeLock, type: bid.output.type, capacity: '0x0' },
+    output_data: tokenData(300000n),
+  }
+  fee.output.capacity = ccc.numToHex(occupied(fee))
+  txs.set(selected.txHash, {
+    tx_status: { status: 'committed', block_number: '0x400', block_hash: hash('ac') },
+    transaction: {
+      hash: selected.txHash,
+      inputs: [state, wideAsk, oneBid].map((cell) => ({ previous_output: cell.out_point })),
+      outputs: [state.output, askPay.output, bidPay.output, residual.output, fee.output],
+      outputs_data: [
+        state.output_data,
+        askPay.output_data,
+        bidPay.output_data,
+        residual.output_data,
+        fee.output_data,
+      ],
+    },
+  })
+  expect(await read(owner(wideAsk), selected, quote)).toMatchObject([
+    { side: 'ask', size: 100000000n, quote: 100000000n, fee: 300000n },
+  ])
+})
+
+it('stops a State lineage walk that exceeds the bounded round cap', async () => {
+  const { txs, read } = fixture()
+  let parent = state
+  for (let i = 0; i < MAX_HISTORY_ROUNDS + 1; i++) {
+    const hashId = '0x' + (0xa0 + i).toString(16).padStart(64, '0')
+    const next = { ...state, out_point: { tx_hash: hashId, index: '0x0' } }
+    txs.set(hashId, {
+      tx_status: { status: 'committed', block_number: '0x400', block_hash: hash('ac') },
+      transaction: {
+        hash: hashId,
+        inputs: [parent, cells[1], cells[2]].map((cell) => ({ previous_output: cell.out_point })),
+        outputs: [state.output],
+        outputs_data: [state.output_data],
+      },
+    })
+    parent = next
+  }
+  await expect(read(undefined, point(parent.out_point))).rejects.toThrow('State history exceeds bound')
 })

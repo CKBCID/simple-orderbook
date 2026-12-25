@@ -698,16 +698,15 @@ pub(crate) mod testutil {
         }
     }
 
-    /// Packed molecule xUDT type script (`table Script`): 16-byte header,
-    /// code_hash 32, hash_type 1, args as 4-byte length + 32 bytes.
+    /// Packed molecule official Data1 xUDT type script (`table Script`).
     pub fn packed_xudt_type() -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(&85u32.to_le_bytes()); // total size
         v.extend_from_slice(&16u32.to_le_bytes()); // code_hash offset
         v.extend_from_slice(&48u32.to_le_bytes()); // hash_type offset
         v.extend_from_slice(&49u32.to_le_bytes()); // args offset
-        v.extend_from_slice(&[0x11; 32]); // code_hash
-        v.push(1u8); // hash_type
+        v.extend_from_slice(&cid_protocol::XUDT_CODE_HASH);
+        v.push(cid_protocol::SCRIPT_HASH_TYPE_DATA1);
         v.extend_from_slice(&32u32.to_le_bytes()); // args length
         v.extend_from_slice(&[0x22; 32]); // args
         v
