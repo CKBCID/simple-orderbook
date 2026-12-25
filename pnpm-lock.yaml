@@ -4,11 +4,6 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
-patchedDependencies:
-  '@ckb-cid/intention-ccc@0.1.0':
-    hash: 42b77dcac641015476642857e05739a0ba81c6d2236d5352defe8dded4bb7df3
-    path: patches/@ckb-cid__intention-ccc@0.1.0.patch
-
 importers:
 
   .: {}
@@ -25,8 +20,8 @@ importers:
         specifier: 0.1.0
         version: 0.1.0
       '@ckb-cid/intention-ccc':
-        specifier: 0.1.0
-        version: 0.1.0(patch_hash=42b77dcac641015476642857e05739a0ba81c6d2236d5352defe8dded4bb7df3)(typescript@6.0.3)
+        specifier: 0.1.2
+        version: 0.1.2(typescript@6.0.3)
       '@noble/hashes':
         specifier: ^2.5.1
         version: 2.5.1
@@ -150,8 +145,8 @@ packages:
   '@ckb-ccc/xverse@1.2.10':
     resolution: {integrity: sha512-7WzfUqWqVeX3i5HE4G1zkzaTPs7GtcqlltIGOPmxTgY92SgaI3aneU02h2QIS9TaTXFZQyQ5zwy3hIQ0b16lOQ==}
 
-  '@ckb-cid/intention-ccc@0.1.0':
-    resolution: {integrity: sha512-vCBaFLu0vDIhKyJJb5Hr2p56WXkPU12JemiL2uvimjrYysK4iQbfMeemYl6BNng0MGECjWUniNvxvlvafxpP+g==}
+  '@ckb-cid/intention-ccc@0.1.2':
+    resolution: {integrity: sha512-HocCeVFLc2kGmiCBGLovfb7NdZDtvWxxGJHw2g1ZP/aiyJyyZLGEx8/IsnYpQzm/WB9YpsRtfNEXVyKa53/HCQ==}
     engines: {node: '>=20.19.0'}
 
   '@ckb-cid/intention@0.1.0':
@@ -1890,7 +1885,7 @@ snapshots:
       - utf-8-validate
       - zod
 
-  '@ckb-cid/intention-ccc@0.1.0(patch_hash=42b77dcac641015476642857e05739a0ba81c6d2236d5352defe8dded4bb7df3)(typescript@6.0.3)':
+  '@ckb-cid/intention-ccc@0.1.2(typescript@6.0.3)':
     dependencies:
       '@ckb-ccc/core': 1.25.1(typescript@6.0.3)
       '@ckb-cid/intention': 0.1.0

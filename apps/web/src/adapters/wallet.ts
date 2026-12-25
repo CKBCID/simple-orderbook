@@ -8,7 +8,7 @@ import {
   decodeIntentionCell,
   occupiedCapacity,
   toCkbScript,
-  type CidConfig,
+  type CidTimeoutConfig,
 } from '@ckb-cid/intention-ccc'
 import {
   outPointKey,
@@ -142,7 +142,7 @@ export async function createTradingWallet(
         !snapshot.stateOutPoint
       )
         throw new Error('Market changed')
-      const config: CidConfig = {
+      const config: CidTimeoutConfig = {
         cidLock,
         cidLockDep,
         processStateOutPoint: snapshot.stateOutPoint,
