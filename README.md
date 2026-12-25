@@ -66,12 +66,71 @@ and verify that redirecting Bob’s payment fails.
 cargo test --locked -p simple-orderbook-tests partial_fill_preserves_priority_and_verifies_payment_locks -- --nocapture
 ```
 
+## Testnet market
+
+[`Process.init_state`](contracts/simple_orderbook/src/ssri.rs) writes the
+generic default for empty input or an ordinary instance salt: a 25-block
+timeout, no trading pairs, and a 3‰ fee. The live four-market State was
+created from a canonical [`OrderbookState`](crates/simple-orderbook-policy/src/state.rs).
+All four markets use CKB as the base (32 zero bytes). The price is quoted
+in tokens per CKB, scaled by `10^8`. Token identity and precision come from
+the [full type script hash](crates/simple-orderbook-policy/src/price.rs).
+Unknown type hashes are rejected rather than treated as 18-decimal tokens.
+
+| Market | Token decimals | Quote type script hash |
+|---|---:|---|
+| [CKB / DOSOPEOPLE](https://testnet.explorer.nervos.org/xudt/0xc4949ac9b3b322e1b35e87848e8013f69818d7a487bf0e135fc8cb94ba01d9d4) | 8 | `0xc4949ac9b3b322e1b35e87848e8013f69818d7a487bf0e135fc8cb94ba01d9d4` |
+| [CKB / STT](https://testnet.explorer.nervos.org/xudt/0xd7532c00fd0928bd9c9132e16d827de036d38148319bc2bf47447eb70d39037f) | 8 | `0xd7532c00fd0928bd9c9132e16d827de036d38148319bc2bf47447eb70d39037f` |
+| [CKB / BTTT](https://testnet.explorer.nervos.org/xudt/0x4836629b460364887cfe2286e8b02b4a8c7f4ad8e5643faea9de89f49449cb6c) | 8 | `0x4836629b460364887cfe2286e8b02b4a8c7f4ad8e5643faea9de89f49449cb6c` |
+| [CKB / ABC](https://testnet.explorer.nervos.org/xudt/0xc6c701cc09545cff87294c900f8a8d5e5ca02ab4ab6fa407c3338042df03ec0a) | 8 | `0xc6c701cc09545cff87294c900f8a8d5e5ca02ab4ab6fa407c3338042df03ec0a` |
+
+The four type scripts use `hash_type=type` and code hash
+`0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb`.
+For settlement include the [xUDT code Cell](https://testnet.explorer.nervos.org/transaction/0xbf6fb538763efec2a70a6a3dcb7242787087e1030c4e7d86585bc63a9d337f5f)
+at output 0 as a code dependency. The Process restricts that deployment to
+the four hashes above. Custom markets using the legacy Data1 deployment
+retain 18 decimals.
+
+The timeout is 25 blocks and the trading fee is 3‰. The xUDT fee recipient
+is the original deployment owner's lock
+`ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqv5puz2ee96nuh9nmc6rtm0n8v7agju4rgdmxlnk`.
+Pass those pairs and that fee lock as canonical State bytes when creating a
+matching instance. Creation does not issue tokens. Verify preserves the
+configuration on every spend.
+
+With CLI 0.1.9 the initial State Cell has 10 CKB above occupied capacity.
+The default xUDT fee Cell alone requires 142 CKB. When capacity is too low,
+the planner skips the token fee. The [guest tests](tests/src/e2e.rs) cover
+both funding levels for every market.
+
+The public testnet migrations to [CID v0.1.5](https://testnet.explorer.nervos.org/transaction/0xaf8b5f1097dcbd4686156ffad14f68827d2423e1c8d187ba193627141aab98fb)
+and [Orderbook v0.1.1](https://testnet.explorer.nervos.org/transaction/0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd)
+preserved both code TYPE_IDs and changed their code outpoints. The
+[four-market State](https://testnet.explorer.nervos.org/transaction/0x3666ac9581e62687fbd5e69bfcc7baa7b46d379d1b98036a5c99b39c3bf58492)
+was created at output 0 with 591 CKB, including 10 spare CKB. Its
+`processTypeHash` is `0xaa550aa78a4fc20d91beccf43069edbe0cd487188996e6c9c224fc7798796c16`.
+Use this State identity as the CID Intention prefix. The original State
+remains a separate instance with zero pairs. See the
+[setup guide](apps/web/README.md#ckb-testnet) for web settings.
+
 ## Web app
 
-The [web demo](apps/web/README.md) runs in memory with sample orders and
-fills. You can inspect Cells, preview a limit order, place it and cancel it.
-Reload to reset the session. The demo does not run a matching engine, sign
-transactions or connect to a CKB node.
+The [web app](apps/web/README.md) opens in demo mode. Choose **View testnet**
+or append `?source=testnet` to the URL to read CKB testnet. The app checks
+the deployed Process, discovers its State Cell and reads live CID orders.
+If the selected State Cell has no CKB / xUDT market, the page shows its
+on-chain configuration and links to the Cell. See the [testnet setup
+guide](apps/web/README.md#ckb-testnet) to select an instance.
+
+Connect a CCC wallet on the four-market State to sign real **testnet**
+orders. Review the amount, Cell capacity and network fee before signing.
+Surplus capacity goes to the Process on settlement. A live order can be
+reclaimed after 25 blocks from the current Cell’s confirmation. Keep a
+plain CKB Cell at the same address for the refund fee. See [wallet trading
+and Sequencer registration](apps/web/README.md#ccc-wallet-and-sequencer).
+
+In demo mode you can inspect sample Cells, preview a limit order, place
+it and cancel it. Reload to reset the in-memory session.
 
 Use Node.js 22.13+ and pnpm 10.15.1 at the repository root.
 
@@ -82,8 +141,8 @@ make web
 
 Open the URL printed by Vite. Run `pnpm check:web` for tests and a production
 build, or [preview the trading UI](apps/web/README.md).
-The [adapter guide](apps/web/README.md#connecting-a-data-source) explains
-how a live implementation would supply orders, balances and trade history.
+See [testnet configuration](apps/web/README.md#ckb-testnet) to select a
+specific instance, token or watch address.
 
 ## Rust build and tests
 
@@ -100,11 +159,26 @@ for the host policy tests. Run `make test-e2e` for the offline suite, which
 builds the contract first. To select a specific compiler, use
 `make build CLANG=clang-18`.
 
+A local rebuild is not expected to match the deployed
+[Orderbook v0.1.1](https://testnet.explorer.nervos.org/transaction/0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd)
+data hash unless it uses the same Rust and Clang versions as that deploy.
+The TYPE_ID code hash stays the on-chain identity; compare a new binary
+against a fresh deploy, not against the historical data hash.
+
 The offline suite runs the Orderbook Process and the real xUDT script in
-CKB-VM. The [fixture](tests/src/fixture.rs) uses an always-success stand-in
-for the CID lock. The [dispatcher project](https://github.com/CKBCID/ckb-common-intention-dispatcher)
-tests the CID lock separately. These commands do not deploy contracts or
-broadcast transactions. Use testnet for any on-chain tests.
+CKB-VM. The [fixture](tests/src/fixture.rs) normally uses an always-success
+stand-in for the CID lock. To verify all four markets with the actual
+[dispatcher](https://github.com/CKBCID/ckb-common-intention-dispatcher)
+as well, build both repositories and run this extra test from here.
+
+```sh
+CID_LOCK_BINARY=/path/to/dispatcher/build/release/ckb_common_intention_dispatcher \
+  cargo test --locked -p simple-orderbook-tests testnet_markets_with_real_cid -- --ignored
+```
+
+The web tests and the guest suite share [eight CCC order outputs](tests/fixtures/ccc-testnet.txt)
+and the deployed State output. The extra test verifies each pair’s settlement
+with all three scripts. These checks run offline and never broadcast transactions.
 
 ## Project commands
 

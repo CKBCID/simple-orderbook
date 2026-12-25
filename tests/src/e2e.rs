@@ -10,14 +10,16 @@
 //! `check_settlement` agree.
 
 use cid_intention_filter::{encode_intention_list, IntentionCell};
-use cid_process_executor::{AssembledTx, ProcessExecutor};
+use cid_process_executor::{vm::call_ssri_method, AssembledTx, ExecutorError, ProcessExecutor};
 use cid_protocol::CidArgs;
 use ckb_cinnabar_calculator::{
     instruction::Instruction,
     operation::{basic::AddHeaderDepByInputIndex, Operation},
     re_exports::ckb_types::{
-        packed::{CellOutput, Transaction},
+        core::ScriptHashType,
+        packed::{Byte32, CellOutput, Script, Transaction},
         prelude::{Builder, Entity, Pack, Unpack},
+        H256,
     },
     simulation::{
         AddFakeAlwaysSuccessCelldep, AddFakeContractCelldep, FakeRpcClient, TransactionSimulator,
@@ -26,11 +28,12 @@ use ckb_cinnabar_calculator::{
     CalculatorError, TransactionCalculator,
 };
 use simple_orderbook_policy::{
-    decode_state, fee_from_tx_molecule_len, occupied_capacity_shannons, parse_xudt_amount,
-    PayloadV0, TargetAsset, PRICE_SCALE,
+    decode_state, encode_state, fee_from_tx_molecule_len, occupied_capacity_shannons,
+    parse_xudt_amount, OrderbookState, PayloadV0, TargetAsset, TradingPair, CKB_TYPE_HASH,
+    FEE_RATE_DEFAULT_PERMILLE, PRICE_SCALE,
 };
 
-use crate::fixture::{Scenario, BID_AMOUNT, CKB, GUEST_CONTRACT, XUDT_CONTRACT};
+use crate::fixture::{guest_binary, Scenario, BID_AMOUNT, CKB, GUEST_CONTRACT, XUDT_CONTRACT};
 
 /// Cycle budget for one simulated transaction.
 const MAX_CYCLES: u64 = 100_000_000;
@@ -85,13 +88,19 @@ fn attach_deps(scenario: &Scenario, rpc: &FakeRpcClient, skeleton: &mut Transact
         Box::new(AddFakeContractCelldep {
             name: GUEST_CONTRACT.to_string(),
             contract_data: scenario.guest.clone(),
-            type_id_args: None,
+            type_id_args: (u8::from(scenario.process_lock.hash_type())
+                == cid_protocol::SCRIPT_HASH_TYPE_TYPE)
+                .then(|| PROCESS_CODE_ID.parse().unwrap()),
         }),
         Box::new(AddFakeAlwaysSuccessCelldep {}),
         Box::new(AddFakeContractCelldep {
             name: XUDT_CONTRACT.to_string(),
             contract_data: scenario.xudt.clone(),
-            type_id_args: None,
+            type_id_args: Some(
+                "44ec8b96663e06cc94c8c468a4d46d7d9af69eaf418f6390c9f11bb763dda0ae"
+                    .parse()
+                    .unwrap(),
+            ),
         }),
     ];
     let intention_inputs: Vec<usize> = skeleton
@@ -190,6 +199,277 @@ fn finalized(scenario: &Scenario) -> (FakeRpcClient, TransactionSkeleton) {
     attach_deps(scenario, &rpc, &mut skeleton);
     top_up_state_fee(&mut skeleton);
     (rpc, skeleton)
+}
+
+// Independent Explorer vectors: xUDT args and the resulting full script hash.
+const TESTNET_TOKENS: [(&str, &str); 4] = [
+    // DOSOPEOPLE
+    (
+        "bf906d29291d84b5f274a4388e19ef1875dfcdc7179f4a6e6992732f28cdf3dc",
+        "0xc4949ac9b3b322e1b35e87848e8013f69818d7a487bf0e135fc8cb94ba01d9d4",
+    ),
+    // STT
+    (
+        "a64698de85da2d94cad8853f32e085a53f6bb8e30d1da91ffb9f6d052f132585",
+        "0xd7532c00fd0928bd9c9132e16d827de036d38148319bc2bf47447eb70d39037f",
+    ),
+    // BTTT
+    (
+        "7f4417b26f803ed049dc1d8cff0d244bad45852fc20ce9282317461f7adcf68d",
+        "0x4836629b460364887cfe2286e8b02b4a8c7f4ad8e5643faea9de89f49449cb6c",
+    ),
+    // ABC
+    (
+        "c8dad273c2551fcabe9a9a2840daa7a2d858b7b591f1a666596a8e2571da0d7a",
+        "0xc6c701cc09545cff87294c900f8a8d5e5ca02ab4ab6fa407c3338042df03ec0a",
+    ),
+];
+
+fn testnet_xudt(args: &str) -> Script {
+    let code = "25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb"
+        .parse::<H256>()
+        .unwrap();
+    Script::new_builder()
+        .code_hash(code.pack())
+        .hash_type(ScriptHashType::Type)
+        .args(args.parse::<H256>().unwrap().as_bytes().pack())
+        .build()
+}
+
+fn pack_fee_lock(lock: &cid_protocol::Script) -> Script {
+    Script::new_builder()
+        .code_hash(lock.code_hash.pack())
+        .hash_type(lock.hash_type)
+        .args(lock.args.pack())
+        .build()
+}
+
+fn four_market_state() -> Vec<u8> {
+    let fee_lock = cid_protocol::Script {
+        code_hash: [
+            0x9b, 0xd7, 0xe0, 0x6f, 0x3e, 0xcf, 0x4b, 0xe0, 0xf2, 0xfc, 0xd2, 0x18, 0x8b, 0x23,
+            0xf1, 0xb9, 0xfc, 0xc8, 0x8e, 0x5d, 0x4b, 0x65, 0xa8, 0x63, 0x7b, 0x17, 0x72, 0x3b,
+            0xbd, 0xa3, 0xcc, 0xe8,
+        ],
+        hash_type: cid_protocol::SCRIPT_HASH_TYPE_TYPE,
+        args: vec![
+            0x94, 0x0f, 0x04, 0xac, 0xe4, 0xba, 0x9f, 0x2e, 0x59, 0xef, 0x1a, 0x1a, 0xf6, 0xf9,
+            0x9d, 0x9e, 0xea, 0x25, 0xca, 0x8d,
+        ],
+    };
+    encode_state(&OrderbookState {
+        timeout_blocks: 25,
+        xudt_fee_lock: fee_lock,
+        pairs: TESTNET_TOKENS
+            .iter()
+            .map(|(args, _)| TradingPair {
+                base: CKB_TYPE_HASH,
+                quote: testnet_xudt(args).calc_script_hash().unpack(),
+            })
+            .collect(),
+        fee_rate_permille: FEE_RATE_DEFAULT_PERMILLE,
+    })
+    .expect("encode four-market state")
+}
+
+#[test]
+fn init_state_empty_and_cli_salt_select_the_same_generic_default() {
+    let guest = guest_binary();
+    // 16-byte instance salt from the original testnet State Cell.
+    let salt = [
+        0xc2, 0x9f, 0x38, 0x7c, 0xbf, 0x08, 0xcd, 0x8b, 0xcc, 0x70, 0x9b, 0x0c, 0x71, 0x24, 0xf1,
+        0x0e,
+    ];
+    let data = call_ssri_method(&guest, "Process.init_state", &salt).unwrap();
+    assert_eq!(
+        data,
+        call_ssri_method(&guest, "Process.init_state", &[]).unwrap()
+    );
+    let state = decode_state(&data).unwrap();
+    assert_eq!(state.timeout_blocks, 25);
+    assert_eq!(state.fee_rate_permille, 3);
+    assert!(state.pairs.is_empty());
+    assert_eq!(state.xudt_fee_lock.code_hash, [0u8; 32]);
+    assert!(state.xudt_fee_lock.args.is_empty());
+}
+
+#[test]
+fn init_state_canonical_four_market_stdin_round_trips() {
+    let guest = guest_binary();
+    let data = four_market_state();
+    assert_eq!(
+        call_ssri_method(&guest, "Process.init_state", &data).unwrap(),
+        data
+    );
+    let state = decode_state(&data).unwrap();
+    assert_eq!(state.pairs.len(), TESTNET_TOKENS.len());
+    for (pair, (args, quote)) in state.pairs.iter().zip(TESTNET_TOKENS) {
+        assert_eq!(pair.base, CKB_TYPE_HASH);
+        assert_eq!(format!("{:#x}", Byte32::from(pair.quote)), quote);
+        assert_eq!(testnet_xudt(args).calc_script_hash().as_slice(), pair.quote);
+        assert_eq!(simple_orderbook_policy::decimals_of(&pair.quote), Some(8));
+    }
+    let fee_lock = pack_fee_lock(&state.xudt_fee_lock);
+    assert_eq!(
+        format!("{:#x}", fee_lock.calc_script_hash()),
+        "0xc97b60038e61afcba164ec5a1c49d4b2e573b2c2166ff03522bd8c6dbf2c7737"
+    );
+}
+
+fn testnet_scenario(args: &str) -> Scenario {
+    let mut scenario = Scenario::build();
+    let data = four_market_state();
+    scenario.state_cell.data =
+        call_ssri_method(&scenario.guest, "Process.init_state", &data).unwrap();
+    scenario.xudt_type = testnet_xudt(args);
+    scenario.xudt_type_hash = scenario.xudt_type.calc_script_hash().unpack();
+    scenario.with_amounts(crate::fixture::ASK_AMOUNT, 100_000_000)
+}
+
+#[test]
+fn init_state_four_eight_decimal_markets_settle_and_verify() {
+    for (args, _) in TESTNET_TOKENS {
+        let scenario = testnet_scenario(args);
+        let state = decode_state(&scenario.state_cell.data).unwrap();
+        let fee_lock = pack_fee_lock(&state.xudt_fee_lock);
+        // CLI 0.1.9 supplies 10 spare CKB. No separate token fee fits.
+        let lean = scenario.with_state_headroom(10 * CKB);
+        let (rpc, tx) = finalized(&lean);
+        assert_eq!(tx.outputs[0].data, lean.state_cell.data);
+        assert_eq!(tx.outputs.len(), 3);
+        assert_eq!(parse_xudt_amount(&tx.outputs[1].data), Some(100_000_000));
+        verify(&rpc, tx).expect("default market must settle with CLI funding");
+
+        let funded = lean.with_state_headroom(200 * CKB);
+        let (rpc, tx) = finalized(&funded);
+        assert_eq!(tx.outputs.len(), 4);
+        assert_eq!(tx.outputs[3].output.lock(), fee_lock);
+        assert_eq!(tx.outputs[3].type_script(), Some(funded.xudt_type.clone()));
+        assert_eq!(parse_xudt_amount(&tx.outputs[1].data), Some(99_700_000));
+        assert_eq!(parse_xudt_amount(&tx.outputs[3].data), Some(300_000));
+        verify(&rpc, tx).expect("the fee output must pass Verify and the xUDT type script");
+    }
+}
+
+// The testnet code TYPE_IDs used in the CCC output vectors. The State
+// TYPE_ID and lock (including instance salt) are read from the first Cell.
+const PROCESS_CODE_ID: &str = "fc489482f0bdcbc0837dddaccf8d4380faf2504de839af3019e3fe1202efd4c5";
+const CID_CODE_ID: &str = "dfe0a1416c7373e8aaae5257445e940b6ff08e9cbc62ebca8541d28997370f25";
+
+fn ccc_scenarios() -> Vec<Scenario> {
+    use ckb_cinnabar_calculator::skeleton::CellOutputEx;
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        let s = hex.strip_prefix("0x").unwrap();
+        assert_eq!(s.len() % 2, 0);
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    // wallet.test.ts constructs the bid and ask via the application's
+    // preview and submission paths. Preserve the entire output and data.
+    let mut cells = include_str!("../fixtures/ccc-testnet.txt")
+        .lines()
+        .map(|line| {
+            let (output, data) = line.split_once(' ').unwrap();
+            CellOutputEx::new(CellOutput::from_slice(&bytes(output)).unwrap(), bytes(data))
+        });
+    let state = cells.next().unwrap();
+    let mut scenarios = Vec::new();
+    for (args, _) in TESTNET_TOKENS {
+        let mut scenario = testnet_scenario(args);
+        assert_eq!(scenario.state_cell.data, state.data);
+        scenario.state_cell = state.clone();
+        scenario.process_lock = state.output.lock();
+        scenario.process_type = state.output.type_().to_opt().unwrap();
+        scenario.process_type_hash = scenario.process_type.calc_script_hash().unpack();
+        for intent in [&mut scenario.ask, &mut scenario.bid] {
+            intent.cell = cells.next().unwrap();
+            intent.lock_args = intent.cell.output.lock().args().raw_data().to_vec();
+        }
+        assert_eq!(
+            scenario.bid.cell.type_script(),
+            Some(scenario.xudt_type.clone())
+        );
+        scenarios.push(scenario);
+    }
+    assert!(cells.next().is_none());
+    scenarios
+}
+
+#[test]
+fn ccc_orders_match_the_deployed_state() {
+    for scenario in ccc_scenarios() {
+        let (_, tx) = finalized(&scenario);
+        assert_eq!(tx.outputs[0].data, scenario.state_cell.data);
+        assert_eq!(tx.outputs[0].output.lock(), scenario.process_lock);
+        assert_eq!(tx.outputs[0].type_script(), Some(scenario.process_type));
+        assert_eq!(tx.outputs.len(), 3);
+        assert_eq!(parse_xudt_amount(&tx.outputs[1].data), Some(100_000_000));
+    }
+}
+
+// Exercise the independently built dispatcher without depending on a
+// developer's checkout layout or checking a second binary into this tree.
+#[test]
+#[ignore = "set CID_LOCK_BINARY to the rebuilt RISC-V dispatcher and run with --ignored"]
+fn testnet_markets_with_real_cid() {
+    let binary = std::fs::read(std::env::var("CID_LOCK_BINARY").expect("CID_LOCK_BINARY")).unwrap();
+    for scenario in ccc_scenarios() {
+        let (rpc, mut tx) = finalized(&scenario);
+        TransactionCalculator::default()
+            .instruction(Instruction::new(vec![Box::new(AddFakeContractCelldep {
+                name: "cid".into(),
+                contract_data: binary.clone(),
+                type_id_args: Some(CID_CODE_ID.parse().unwrap()),
+            })]))
+            .apply_skeleton(&rpc, &mut tx)
+            .unwrap();
+        top_up_state_fee(&mut tx);
+        verify(&rpc, tx).expect("CID, Process and xUDT must agree on the same settlement");
+    }
+}
+
+#[test]
+fn handle_rejects_an_unregistered_token_on_the_same_testnet_deployment() {
+    let scenario = testnet_scenario(&"12".repeat(32));
+    let selected = handle_selected(&scenario, &[scenario.bid.wire()], scenario.mock_host());
+    assert!(selected.is_empty());
+}
+
+#[test]
+fn init_state_does_not_cross_distinct_eight_decimal_tokens() {
+    let first = testnet_scenario(TESTNET_TOKENS[0].0);
+    let second = testnet_scenario(TESTNET_TOKENS[1].0);
+    let mixed = Scenario {
+        bid: second.bid,
+        ..first
+    };
+    assert!(assemble(&mixed, &mixed.feed()).is_none());
+}
+
+#[test]
+fn init_state_preserves_a_canonical_custom_market_byte_for_byte() {
+    let scenario = Scenario::build();
+    let mut state = decode_state(&scenario.state_cell.data).unwrap();
+    state.timeout_blocks = 42;
+    state.fee_rate_permille = 7;
+    let data = simple_orderbook_policy::encode_state(&state).unwrap();
+    assert_eq!(
+        call_ssri_method(&scenario.guest, "Process.init_state", &data).unwrap(),
+        data
+    );
+}
+
+#[test]
+fn init_state_does_not_create_a_default_market_on_stdin_overflow() {
+    let input = vec![0x55; cid_intention_filter::HANDLE_STDIN_MAX + 1];
+    assert!(matches!(
+        call_ssri_method(&guest_binary(), "Process.init_state", &input),
+        Err(ExecutorError::Incompatible(ERROR_READ_FAILED))
+    ));
 }
 
 #[test]
@@ -639,10 +919,9 @@ fn assemble_with_unmatched_xudt_order_still_verifies_when_state_fits_one_fee_cel
 // Residual provenance (audit P1): SSRI only lets a residual inherit order_time
 // when its full lineage back to a first order is verified off-chain.
 
-use cid_process_executor::{ExecutorError, HostQuery, HostQueryError, MockHost};
-use ckb_cinnabar_calculator::re_exports::ckb_types::{
-    core::ScriptHashType,
-    packed::{CellOutputVec, OutPoint as PackedOutPoint, RawTransaction, Script},
+use cid_process_executor::{HostQuery, HostQueryError, MockHost};
+use ckb_cinnabar_calculator::re_exports::ckb_types::packed::{
+    CellOutputVec, OutPoint as PackedOutPoint, RawTransaction,
 };
 use simple_orderbook_policy::{encode_payload_v0, encode_xudt_amount};
 

@@ -28,6 +28,21 @@ describe('fixed-point input', () => {
 })
 
 describe('full-fill estimates', () => {
+  it('converts 8-decimal quote amounts using integer arithmetic at 8-decimal prices', () => {
+    const calc = (changes: Partial<Draft>) => estimate({ ...initial, ...changes }, null, 3, 8)
+    const input = { asset: 'xUDT', value: '1' } as const
+    const buy = calc({ input, price: '3' })
+    expect(buy.gross).toEqual({ CKB: 33333333n, xUDT: 100000000n })
+    const sell = calc({ input, price: '3', pay: 'CKB' })
+    expect(sell.gross).toEqual({ CKB: 33333334n, xUDT: 100000002n })
+    expect(sell.fee).toBe(300000n)
+    expect(calc({ input: { ...input, value: '0.000000001' } }).error).toBeTruthy()
+    expect(calc({ input: { asset: 'CKB', value: '1' }, price: '0.00000001' }).gross.xUDT).toBe(1n)
+    expect(
+      calc({ input: { asset: 'CKB', value: '1.00000001' }, price: '0.5', pay: 'CKB' }).gross.xUDT,
+    ).toBe(50000000n)
+  })
+
   it('charges the fee on the asset received and applies slippage to the net', () => {
     const result = preview()
     expect(result.fields).toEqual({ CKB: '500', xUDT: '500.50' })
@@ -72,7 +87,11 @@ describe('full-fill estimates', () => {
     expect(preview({ price: '0.123456789' }).error).toBeTruthy()
     expect(preview({ input: { asset: 'xUDT', value: '0.000000001' } }).error).toBeTruthy()
     expect(preview({ input: { asset: 'xUDT', value: '4000' } }).error).toBe('')
-    expect(preview({ input: { asset: 'xUDT', value: '4000.000000000000000001' } }).error).toBeTruthy()
-    expect(preview({ pay: 'CKB', input: { asset: 'CKB', value: '2400.00000001' } }).error).toBeTruthy()
+    expect(
+      preview({ input: { asset: 'xUDT', value: '4000.000000000000000001' } }).error,
+    ).toBeTruthy()
+    expect(
+      preview({ pay: 'CKB', input: { asset: 'CKB', value: '2400.00000001' } }).error,
+    ).toBeTruthy()
   })
 })

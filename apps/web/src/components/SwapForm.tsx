@@ -1,6 +1,9 @@
-import { type CSSProperties, useLayoutEffect, useRef, useState } from 'react'
+import type { Stage } from '../domain/progress'
+import { useWallet } from './WalletContext'
+import { useMarketUnits } from './MarketUnits'
+import { type CSSProperties, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { bestPrice, orderRequest, type Snapshot } from '../domain/market'
-import { type Asset, type Draft, decimals, estimate, formatUnits } from '../domain/quote'
+import { type Asset, type Draft, estimate, formatUnits } from '../domain/quote'
 import { useLanguage } from '../i18n'
 import { Coin } from './Icon'
 import { GardenScene } from './GardenScene'
@@ -13,7 +16,8 @@ interface SwapProps extends OrderActions {
   snapshot: Snapshot
   draft: Draft
   onChange: (draft: Draft) => void
-  submitted: boolean
+  unresolved?: boolean
+  refreshingMarket?: boolean
 }
 
 type Ticket = Review & { phase: 'opening' | 'review' | 'closing' }
@@ -29,73 +33,110 @@ export function SwapForm({
   snapshot,
   draft,
   onChange,
-  submitted,
   prepareOrder,
+  unresolved,
+  refreshingMarket,
   ...actions
 }: SwapProps) {
   const { t } = useLanguage()
+  const { symbols, places } = useMarketUnits()
   const { account, feePermille, book } = snapshot
-  const maxPay = account?.maxPay ?? null
+  const wallet = useWallet()
+  const connect = snapshot.walletEnabled && wallet && !wallet.connected
+  const maxPay = snapshot.readOnly ? null : (account?.maxPay ?? null)
   const { pay, price, slippageBps } = draft
   const best = bestPrice(book, pay)
+  const [previewStage, setPreviewStage] = useState<Stage>('rate')
   const [ticket, setTicket] = useState<Ticket | null>(null)
-  const [preflight, setPreflight] = useState<'idle' | 'pending' | 'failed'>('idle')
-  const pending = useRef<AbortController | null>(null)
   const front = useRef<HTMLFormElement>(null)
   const receipt = useRef<HTMLDivElement>(null)
   const pendingFocus = useRef<HTMLButtonElement | null>(null)
   const phase = ticket?.phase
   const previewing = phase === 'opening' || phase === 'review'
-  const result = estimate(draft, maxPay, feePermille)
+  const result = estimate(draft, maxPay, feePermille, places.xUDT)
   const { receive, fields, error } = result
-  const blocked = actions.stale
-    ? t('请先更新行情', 'Refresh market first')
-    : !account
-      ? t('钱包未连接', 'Connect wallet first')
-      : t(error, errors[error] ?? error)
+  const blocked = refreshingMarket
+    ? t('正在同步行情…', 'Syncing market…')
+    : snapshot.readOnly
+      ? t('测试网只读模式', 'Read-only testnet')
+      : unresolved
+        ? t('等待交易确认', 'Awaiting transaction confirmation')
+        : actions.stale
+          ? t('请先更新行情', 'Refresh market first')
+          : !account
+            ? t('钱包未连接', 'Connect wallet first')
+            : t(error, errors[error] ?? error)
   const balance = maxPay?.[pay] ?? 0n
   // Only the visual slider uses a number. Its scale is basis points, including 100%.
   const allocated = balance > 0n ? (result.gross[pay] * 10000n + balance / 2n) / balance : 0n
   const percent = Number(allocated > 10000n ? 10000n : allocated) / 100
 
-  // Ignore late responses after an edit, account change or funding change.
-  // Unrelated market ticks can arrive while an order is being prepared.
-  useLayoutEffect(() => {
-    setPreflight('idle')
-    return () => {
-      pending.current?.abort()
-      pending.current = null
+  function preview() {
+    if (connect) {
+      wallet?.connect()
+      return
     }
-  }, [
-    draft,
-    snapshot.network,
-    snapshot.market.id,
-    account?.address,
-    account?.balances.CKB,
-    account?.balances.xUDT,
-    balance,
-    feePermille,
-    actions.stale,
-  ])
-
-  async function preview() {
-    if (blocked || ticket || pending.current) return
-    const controller = new AbortController()
-    pending.current = controller
-    setPreflight('pending')
-    try {
-      const request = orderRequest(snapshot, result, slippageBps)
-      const prepared = await prepareOrder(request, controller.signal)
-      if (controller.signal.aborted) return
-      if (prepared.result.error) throw new Error(prepared.result.error)
-      setPreflight('idle')
-      setTicket({ ...prepared, network: snapshot.network, phase: 'opening' })
-    } catch {
-      if (!controller.signal.aborted) setPreflight('failed')
-    } finally {
-      if (pending.current === controller) pending.current = null
-    }
+    if (blocked || ticket || !account) return
+    setTicket({
+      phase: 'opening',
+      status: 'loading',
+      network: snapshot.network,
+      request: orderRequest(snapshot, result, slippageBps),
+      result,
+      maxPay: balance,
+      occupiedCapacity: account.orderCapacity?.[pay],
+    })
   }
+
+  const stale =
+    actions.stale ||
+    (!!ticket &&
+      (result.price !== ticket.request.price ||
+        pay !== ticket.request.pay ||
+        result.gross[pay] !== ticket.request.amount ||
+        slippageBps !== ticket.request.slippageBps ||
+        feePermille !== ticket.request.feePermille ||
+        ticket.request.address !== account?.address ||
+        ticket.request.marketId !== snapshot.market.id ||
+        ticket.network !== snapshot.network ||
+        ticket.request.amount > balance))
+  // The review face mounts immediately. Keep one preparation across the
+  // opening animation and ordinary market ticks. Discard late responses.
+  const pending =
+    !stale && ticket?.status === 'loading' && phase !== 'closing' ? ticket.request : undefined
+  useEffect(() => {
+    if (!pending) return
+    const controller = new AbortController()
+    const { signal } = controller
+    function fail() {
+      if (signal.aborted) return
+      controller.abort()
+      setTicket((current) =>
+        current && current.request === pending && current.status === 'loading'
+          ? { ...current, status: 'error' }
+          : current,
+      )
+    }
+    const timer = setTimeout(fail, 60_000)
+    setPreviewStage('rate')
+    prepareOrder(pending, signal, (stage) => {
+      if (!signal.aborted) setPreviewStage(stage)
+    })
+      .then((prepared) => {
+        if (signal.aborted) return
+        if (prepared.result.error) return fail()
+        setTicket((current) =>
+          current?.request === pending && current.status === 'loading'
+            ? { ...prepared, status: 'ready', network: current.network, phase: current.phase }
+            : current,
+        )
+      }, fail)
+      .finally(() => clearTimeout(timer))
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [pending, prepareOrder])
 
   useLayoutEffect(() => {
     if (!phase || phase === 'review') {
@@ -117,7 +158,7 @@ export function SwapForm({
 
   function allocate(part: number) {
     const amount = (balance * BigInt(Math.round(part * 100))) / 10000n
-    onChange({ ...draft, input: { asset: pay, value: formatUnits(amount, decimals[pay]) } })
+    onChange({ ...draft, input: { asset: pay, value: formatUnits(amount, places[pay]) } })
   }
 
   function reverse() {
@@ -138,11 +179,16 @@ export function SwapForm({
         <div className="between">
           <label htmlFor={id}>{selling ? t('卖出', 'Sell') : t('买入', 'Buy')}</label>
           <small>
-            {selling ? t('可用', 'Available') : t('余额', 'Balance')}{' '}
+            {selling && !snapshot.readOnly ? t('可用', 'Available') : t('余额', 'Balance')}{' '}
             {account
-              ? formatUnits(selling ? balance : account.balances[asset], decimals[asset], 0, true)
+              ? formatUnits(
+                  selling && !snapshot.readOnly ? balance : account.balances[asset],
+                  places[asset],
+                  0,
+                  true,
+                )
               : '—'}
-            {selling && account && (
+            {selling && account && !snapshot.readOnly && (
               <button type="button" id="max" disabled={!balance} onClick={() => allocate(100)}>
                 {t('最大', 'Max')}
               </button>
@@ -150,22 +196,24 @@ export function SwapForm({
           </small>
         </div>
         <div className="between amount-line">
-          <input
-            id={id}
-            inputMode="decimal"
-            autoComplete="off"
-            value={value}
-            title={value}
-            aria-label={(selling ? t('卖出', 'Sell') : t('买入', 'Buy')) + ' ' + asset}
-            placeholder="0"
-            style={{ '--digits': Math.max(value.length, 1) } as CSSProperties}
-            onChange={(event) =>
-              onChange({ ...draft, input: { asset, value: event.target.value } })
-            }
-          />
+          <span className="amount-value">
+            <input
+              id={id}
+              inputMode="decimal"
+              autoComplete="off"
+              value={value}
+              title={value}
+              aria-label={(selling ? t('卖出', 'Sell') : t('买入', 'Buy')) + ' ' + symbols[asset]}
+              placeholder="0"
+              style={{ '--digits': Math.max(value.length, 1) } as CSSProperties}
+              onChange={(event) =>
+                onChange({ ...draft, input: { asset, value: event.target.value } })
+              }
+            />
+          </span>
           <span className="token row">
             <Coin asset={asset} />
-            {asset}
+            {symbols[asset]}
           </span>
         </div>
       </div>
@@ -187,7 +235,7 @@ export function SwapForm({
           inert={!!ticket}
           onSubmit={(event) => {
             event.preventDefault()
-            void preview()
+            preview()
           }}
         >
           <div className="amounts">
@@ -245,7 +293,7 @@ export function SwapForm({
                 onChange={(bps) => onChange({ ...draft, slippageBps: bps })}
               />
             </div>
-            <div className="limit-field row">
+            <div className="limit-field row" data-long={symbols.xUDT.length > 6}>
               <span>1 CKB =</span>
               <input
                 id="price"
@@ -256,7 +304,7 @@ export function SwapForm({
                 placeholder="0.0000"
                 onChange={(event) => onChange({ ...draft, price: event.target.value })}
               />
-              <span>xUDT</span>
+              <span>{symbols.xUDT}</span>
               <button
                 type="button"
                 id="best"
@@ -275,15 +323,13 @@ export function SwapForm({
               id="preview"
               className="ticket-cta"
               type="submit"
-              disabled={!!blocked || preflight === 'pending'}
-              aria-busy={preflight === 'pending'}
+              disabled={connect ? wallet?.connecting : !!blocked}
             >
-              {blocked ||
-                (preflight === 'pending'
-                  ? t('预览中…', 'Preparing…')
-                  : preflight === 'failed'
-                    ? t('预览失败，点击重试', 'Preview failed. Retry')
-                    : t('预览兑换', 'Review swap'))}
+              {connect
+                ? wallet?.connecting
+                  ? t('正在连接…', 'Connecting…')
+                  : t('连接 CCC 钱包', 'Connect CCC wallet')
+                : blocked || t('预览兑换', 'Review swap')}
               {!blocked && <i aria-hidden="true" />}
             </button>
           </div>
@@ -294,31 +340,16 @@ export function SwapForm({
               {...actions}
               snapshot={snapshot}
               review={ticket}
-              stale={
-                actions.stale ||
-                result.price !== ticket.request.price ||
-                pay !== ticket.request.pay ||
-                result.gross[pay] !== ticket.request.amount ||
-                slippageBps !== ticket.request.slippageBps
-              }
+              previewStage={previewStage}
+              stale={stale}
+              onRetry={() => {
+                if (ticket.status === 'error') setTicket({ ...ticket, status: 'loading' })
+              }}
               onClose={() => setTicket({ ...ticket, phase: 'closing' })}
             />
           </div>
         )}
       </div>
-      {submitted && !ticket && (
-        <div role="status" className="order-notice between">
-          {actions.stale
-            ? t('委托已提交，请刷新行情。', 'Order submitted. Refresh market data.')
-            : t('委托已提交，等待撮合。', 'Order submitted. Awaiting match.')}
-          <button
-            type="button"
-            onClick={() => document.getElementById('records')?.scrollIntoView({ block: 'start' })}
-          >
-            {t('查看委托', 'View orders')}
-          </button>
-        </div>
-      )}
     </section>
   )
 }

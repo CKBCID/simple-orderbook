@@ -10,6 +10,12 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@ckb-ccc/connector-react": "2.3.3",
+    "@ckb-ccc/core": "1.25.1",
+    "@ckb-cid/intention": "0.1.0",
+    "@ckb-cid/intention-ccc": "0.1.0",
+    "@noble/hashes": "^2.5.1",
+    "@scure/base": "^2.5.1",
     "react": "^19.2.4",
     "react-dom": "^19.2.4"
   },

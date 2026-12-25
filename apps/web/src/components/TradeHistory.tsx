@@ -1,10 +1,14 @@
+import type { Stage, Report } from '../domain/progress'
+import { Steps } from './Steps'
+import { useMarketUnits } from './MarketUnits'
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
-import type { CancelPreview } from '../adapters/OrderbookAdapter'
+import type { CancelPreview, TxStatus } from '../adapters/OrderbookAdapter'
 import {
   orderHistory,
   originalBase,
   outPointKey,
   type OrderCell,
+  type PendingOrder,
   type Snapshot,
   type Trade,
 } from '../domain/market'
@@ -20,13 +24,22 @@ export type Direction = 'all' | Trade['side']
 export type RecordsView = 'orders' | 'history'
 
 interface HistoryProps {
+  refreshingMarket?: boolean
+  confirmation?: TxStatus
+  readStage?: Stage
+  rounds?: number
   view: RecordsView
   onViewChange: (view: RecordsView) => void
+  onRetry?: (view: RecordsView) => void
   snapshot: Snapshot
   filter: Direction
   onFilter: (direction: Direction) => void
-  prepareCancel?: (cell: OrderCell, signal: AbortSignal) => Promise<CancelPreview>
-  onCancel?: (preview: CancelPreview) => Promise<void>
+  prepareCancel?: (
+    cell: OrderCell,
+    signal: AbortSignal,
+    progress?: Report,
+  ) => Promise<CancelPreview>
+  onCancel?: (preview: CancelPreview, progress?: Report) => Promise<void>
   stale?: boolean
   simulated?: boolean
 }
@@ -40,15 +53,18 @@ function subscribeCompact(update: () => void) {
   return () => query.removeEventListener('change', update)
 }
 
-function LedgerTime({ iso }: { iso?: string }) {
+function LedgerTime({ iso, submitted }: { iso?: string; submitted?: boolean }) {
   const { t } = useLanguage()
   if (!iso) return <>—</>
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return <>—</>
   const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
   const text = local.toISOString().slice(0, 19).replace('T', ' ')
+  const description = submitted
+    ? t('本地提交时间', 'Local submission time')
+    : t('本地时间', 'Local time')
   return (
-    <time dateTime={iso} title={text + ' · ' + t('本地时间', 'Local time')}>
+    <time dateTime={iso} title={text + ' · ' + description}>
       {text}
     </time>
   )
@@ -56,13 +72,14 @@ function LedgerTime({ iso }: { iso?: string }) {
 
 function Progress({ history }: { history: Trade['history'] }) {
   const { t } = useLanguage()
+  const { symbols, places } = useMarketUnits()
   if (!history || history.originalInput <= 0n) {
     return <span title={t('暂无累计成交数据', 'Cumulative fills unavailable')}>—</span>
   }
   const { originalInput, spentInput, payAsset } = history
   const percent = Math.min(100, Math.max(0, Number((spentInput * 10000n) / originalInput) / 100))
-  const amount = (value: bigint) => formatUnits(value, decimals[payAsset], 0, true)
-  const detail = `${t('累计支付', 'Spent')} ${amount(spentInput)} / ${amount(originalInput)} ${payAsset}`
+  const amount = (value: bigint) => formatUnits(value, places[payAsset], 0, true)
+  const detail = `${t('累计支付', 'Spent')} ${amount(spentInput)} / ${amount(originalInput)} ${symbols[payAsset]}`
   return (
     <div
       className="meter"
@@ -146,7 +163,7 @@ function Filter({ filter, onFilter }: Pick<HistoryProps, 'filter' | 'onFilter'>)
 }
 
 interface RowProps {
-  item: Trade | OrderCell
+  item: Trade | OrderCell | PendingOrder
   network: string
   simulated?: boolean
   compact: boolean
@@ -155,13 +172,27 @@ interface RowProps {
 
 function LedgerRow({ item, network, simulated, compact, requestCancel }: RowProps) {
   const { t } = useLanguage()
+  const { places } = useMarketUnits()
   const [open, setOpen] = useState(false)
   const id = useId()
   const order = 'outPoint' in item
+  const pending = 'pendingStatus' in item
+  const status = pending ? item.pendingStatus : undefined
+  const hint =
+    status === 'unknown'
+      ? t('广播结果待核实，请勿重复提交。', 'Broadcast status unknown. Do not resubmit.')
+      : status === 'indexing'
+        ? t('交易已上链，正在同步委托。', 'Confirmed. Waiting for the indexer.')
+        : t(
+            '挂单已提交，正在等待链上确认。确认前无法撤单。',
+            'Submitted. Cancellation is unavailable until confirmation.',
+          )
   const history = order ? orderHistory(item) : item.history
-  const size = order ? history && originalBase(history) : item.size
-  const time = <LedgerTime iso={order ? item.placedAt : item.confirmedAt} />
-  const block = (
+  const size = order ? history && originalBase(history, places.xUDT) : item.size
+  const time = <LedgerTime iso={order ? item.placedAt : item.confirmedAt} submitted={pending} />
+  const block = pending ? (
+    <>—</>
+  ) : (
     <span className="block-number" title={t('区块号', 'Block')}>
       #{(order ? item.confirmationBlock : item.block).toLocaleString('en-US')}
     </span>
@@ -181,6 +212,7 @@ function LedgerRow({ item, network, simulated, compact, requestCancel }: RowProp
       <tr
         className={'ledger-row ' + tone}
         data-side={item.side}
+        data-pending={status}
         onClick={(event) => {
           if (
             !(event.target as Element).closest('button, a, input') &&
@@ -206,7 +238,11 @@ function LedgerRow({ item, network, simulated, compact, requestCancel }: RowProp
         <td className="entry-size">{size === undefined ? '—' : ckb(size)}</td>
         {(!compact || !order) && (
           <td className="entry-left">
-            {order ? ckb(item.remaining) : formatUnits(item.quote, decimals.xUDT, 2, true)}
+            {pending
+              ? '—'
+              : order
+                ? ckb(item.remaining)
+                : formatUnits(item.quote, places.xUDT, 2, true)}
             {compact && <Progress history={history} />}
           </td>
         )}
@@ -218,13 +254,32 @@ function LedgerRow({ item, network, simulated, compact, requestCancel }: RowProp
         {!compact && <td className="entry-block">{block}</td>}
         {!compact && <td className="entry-cell">{point}</td>}
         <td className="entry-action">
-          {order ? (
+          {pending ? (
+            <span className="pending-label" tabIndex={0} aria-describedby={id + '-hint'}>
+              {status === 'unknown'
+                ? t('待核实', 'Unclear')
+                : status === 'indexing'
+                  ? t('同步中', 'Syncing')
+                  : t('待确认', 'Pending')}
+              <span role="tooltip" id={id + '-hint'}>
+                {hint}
+              </span>
+            </span>
+          ) : order ? (
             <button
               className="cancel"
               disabled={!requestCancel || !item.cancelRoute}
+              data-waiting={item.blocksUntilCancel ? 'true' : undefined}
+              title={
+                item.blocksUntilCancel
+                  ? t('距离超时撤单还需等待的区块数', 'Blocks until a timeout refund')
+                  : undefined
+              }
               onClick={() => requestCancel?.(item)}
             >
-              {t('撤单', 'Cancel')}
+              {item.blocksUntilCancel
+                ? t('剩 ' + item.blocksUntilCancel + ' 块', item.blocksUntilCancel + ' blocks')
+                : t('撤单', 'Cancel')}
             </button>
           ) : (
             <span className="paid">
@@ -235,7 +290,7 @@ function LedgerRow({ item, network, simulated, compact, requestCancel }: RowProp
         </td>
       </tr>
       {compact && (
-        <tr className={'entry-meta ' + tone} onClick={toggle}>
+        <tr className={'entry-meta ' + tone} data-pending={status} onClick={toggle}>
           <td colSpan={5}>
             <div className="record-meta">
               {time}
@@ -278,7 +333,7 @@ interface CancelProps extends Required<Pick<HistoryProps, 'prepareCancel' | 'onC
 }
 
 function CancelOrder({
-  cell,
+  cell: initialCell,
   address,
   marketId,
   network,
@@ -289,6 +344,11 @@ function CancelOrder({
   onClose,
 }: CancelProps) {
   const { t } = useLanguage()
+  const { symbols, places } = useMarketUnits()
+  // The parent keys this dialog by account, market, OutPoint and route.
+  // A new snapshot of the same immutable Cell must not abort a slow preflight.
+  const [cell] = useState(initialCell)
+  const [stage, setStage] = useState<Stage>('recheck')
   const [preview, setPreview] = useState<CancelPreview | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(false)
@@ -297,10 +357,14 @@ function CancelOrder({
 
   useEffect(() => {
     setPreview(null)
+    setError(false)
     if (stale) return
     const controller = new AbortController()
     const { signal } = controller
-    prepareCancel(cell, signal).then(
+    setStage('recheck')
+    prepareCancel(cell, signal, (step) => {
+      if (!signal.aborted) setStage(step)
+    }).then(
       (next) => {
         if (signal.aborted) return
         const { request } = next
@@ -327,7 +391,7 @@ function CancelOrder({
     ? [
         t('预计退回', 'Est. refund') + ' ' + ckb(preview.refund.CKB) + ' CKB',
         ...(preview.refund.xUDT
-          ? [formatUnits(preview.refund.xUDT, decimals.xUDT, 0, true) + ' xUDT']
+          ? [formatUnits(preview.refund.xUDT, places.xUDT, 0, true) + ' ' + symbols.xUDT]
           : []),
         (preview.route === 'timeout_burn'
           ? t('另付网络费', 'Additional network fee')
@@ -343,7 +407,8 @@ function CancelOrder({
     if (disabled) return
     setBusy(true)
     try {
-      await onCancel(preview)
+      setStage('recheck')
+      await onCancel(preview, setStage)
       onClose()
     } catch {
       setError(true)
@@ -365,11 +430,13 @@ function CancelOrder({
       <dl>
         <div>
           <dt>{t('限价', 'Limit')}</dt>
-          <dd>{priceText(cell.price)} xUDT</dd>
+          <dd>
+            {priceText(cell.price)} {symbols.xUDT}
+          </dd>
         </div>
         <div>
           <dt>{t('委托量', 'Order size')}</dt>
-          <dd>{history ? ckb(originalBase(history)) + ' CKB' : '—'}</dd>
+          <dd>{history ? ckb(originalBase(history, places.xUDT)) + ' CKB' : '—'}</dd>
         </div>
         <div>
           <dt>{t('已成交', 'Filled')}</dt>
@@ -384,10 +451,11 @@ function CancelOrder({
         <div className="cancel-amount">
           <dt>{t('本次撤单', 'Cancel size')}</dt>
           <dd title={refundTitle}>
-            {formatUnits(cell.amount, decimals[pay], 0, true)} {pay}
+            {formatUnits(cell.amount, places[pay], 0, true)} {symbols[pay]}
           </dd>
         </div>
       </dl>
+      {!simulated && refundTitle && <p>{refundTitle}</p>}
       {cell.residualSeq > 0n && (
         <small>{t('已成交部分不受影响', 'Previous fills are unaffected.')}</small>
       )}
@@ -396,8 +464,16 @@ function CancelOrder({
       )}
       {error && (
         <p role="alert">
-          {t('请刷新行情并核对委托状态。', 'Refresh the market and check the order status.')}
+          {simulated
+            ? t('请刷新行情并核对委托状态。', 'Refresh the market and check the order status.')
+            : t(
+                '请核对委托是否仍在，并保留一个同地址的普通 CKB Cell 支付网络费。',
+                'Check that the order is live and keep a plain CKB Cell at the same address for the fee.',
+              )}
         </p>
+      )}
+      {!error && !stale && (busy || !preview) && (
+        <Steps flow={busy ? 'cancel' : 'refund'} stage={stage} />
       )}
       <div className="cancel-actions">
         <button disabled={busy} id="keep" onClick={onClose}>
@@ -418,6 +494,7 @@ function CancelOrder({
 
 function ColumnHeaders({ done, compact }: { done: boolean; compact: boolean }) {
   const { t } = useLanguage()
+  const { symbols } = useMarketUnits()
   return (
     <tr id="columns">
       <th scope="col" className="entry-side">
@@ -429,7 +506,7 @@ function ColumnHeaders({ done, compact }: { done: boolean; compact: boolean }) {
         </th>
       )}
       <th scope="col" className="entry-price">
-        {done ? t('成交价', 'Price') : t('限价', 'Limit')} <small>(xUDT)</small>
+        {done ? t('成交价', 'Price') : t('限价', 'Limit')} <small>({symbols.xUDT})</small>
       </th>
       <th scope="col" className="entry-size">
         {t(done ? '数量' : '委托量', 'Size')} <small>(CKB)</small>
@@ -437,7 +514,7 @@ function ColumnHeaders({ done, compact }: { done: boolean; compact: boolean }) {
       {(!compact || done) && (
         <th scope="col" className="entry-left">
           {done ? t('成交额', 'Total') : t('可撤量', 'Open')}{' '}
-          <small>({done ? 'xUDT' : 'CKB'})</small>
+          <small>({done ? symbols.xUDT : 'CKB'})</small>
         </th>
       )}
       {(!compact || !done) && (
@@ -486,15 +563,20 @@ function TabIcon({ history }: { history: boolean }) {
 }
 
 export function TradeHistory({
-  snapshot: { account, network, market },
+  snapshot: { account, network, market, readOnly },
   filter,
   onFilter,
   prepareCancel,
   onCancel,
   stale,
   simulated,
+  confirmation,
+  refreshingMarket,
+  readStage,
+  rounds,
   view: active,
   onViewChange,
+  onRetry,
 }: HistoryProps) {
   const { t } = useLanguage()
   const done = active === 'history'
@@ -504,10 +586,19 @@ export function TradeHistory({
     () => window.matchMedia(compactQuery).matches,
     () => false,
   )
-  const rows =
-    (done ? account?.trades : account?.orders)?.filter(
-      (row) => filter === 'all' || row.side === filter,
-    ) ?? []
+  const status = done ? account?.historyStatus : account?.ordersStatus
+  const busy = status === 'loading'
+  const orders = account?.pendingOrder
+    ? [account.pendingOrder, ...account.orders]
+    : (account?.orders ?? [])
+  const records = done ? (account?.trades ?? []) : orders
+  const rows = records.filter(
+    (row) =>
+      ((!busy && status !== 'error') ||
+        (done && account?.historyCached) ||
+        'pendingStatus' in row) &&
+      (filter === 'all' || row.side === filter),
+  )
   const cancelId = (cell: OrderCell) =>
     [market.id, account?.address, outPointKey(cell.outPoint), cell.cancelRoute].join(':')
   const target = cancelKey && account?.orders.find((cell) => cancelId(cell) === cancelKey)
@@ -517,14 +608,23 @@ export function TradeHistory({
       : (cell: OrderCell) => setCancelKey(cancelId(cell))
 
   function emptyMessage() {
+    if (refreshingMarket) return t('正在同步最新行情…', 'Syncing the latest market…')
     if (!account)
       return t(
-        '钱包未连接，连接后可查看成交记录和当前委托。',
+        '钱包未连接，连接后可查看委托和成交记录。',
         'Connect a wallet to see your orders and trades.',
       )
+    if (busy)
+      return done
+        ? t('正在同步成交记录…', 'Syncing trades…')
+        : t('正在加载委托…', 'Loading open orders…')
+    if (status === 'error')
+      return done
+        ? t('成交记录加载失败', 'Trade history unavailable')
+        : t('委托加载失败', 'Open orders unavailable')
+    if (done && (readOnly || account?.historyStatus === 'unavailable'))
+      return t('尚未接入成交记录', 'Trade history is not indexed yet.')
     if (!done) return t('暂无委托', 'No open orders')
-    if (account.historyStatus === 'loading') return t('正在同步成交记录…', 'Syncing trades…')
-    if (account.historyStatus === 'error') return t('成交记录加载失败', 'Trade history unavailable')
     return t('暂无成交记录', 'No trades')
   }
 
@@ -546,17 +646,22 @@ export function TradeHistory({
           <button
             id="orders"
             role="tab"
+            aria-busy={account?.ordersStatus === 'loading'}
             aria-controls="ledger-panel"
             aria-selected={!done}
             tabIndex={done ? -1 : 0}
             onClick={() => onViewChange('orders')}
           >
             <TabIcon history={false} />
-            {t('我的委托', 'Open orders') + (account ? ' (' + account.orders.length + ')' : '')}
+            {t('我的委托', 'Open orders') +
+              (account && (!account.ordersStatus || account.ordersStatus === 'ready')
+                ? ' (' + orders.length + ')'
+                : '')}
           </button>
           <button
             id="history"
             role="tab"
+            aria-busy={account?.historyStatus === 'loading'}
             aria-controls="ledger-panel"
             aria-selected={done}
             tabIndex={done ? 0 : -1}
@@ -568,7 +673,26 @@ export function TradeHistory({
         </nav>
         {account && <Filter filter={filter} onFilter={onFilter} />}
       </div>
-      <div id="ledger-panel" role="tabpanel" aria-labelledby={active}>
+      {confirmation && (
+        <div className="transaction-sync">
+          {confirmation === 'unknown' && (
+            <span>
+              {t('广播结果待核实，请勿重复提交', 'Broadcast uncertain. Do not resubmit.')}
+            </span>
+          )}
+          <Steps
+            flow="confirmation"
+            stage={
+              confirmation === 'indexing'
+                ? 'index'
+                : confirmation === 'unknown'
+                  ? 'send'
+                  : 'confirm'
+            }
+          />
+        </div>
+      )}
+      <div id="ledger-panel" role="tabpanel" aria-labelledby={active} aria-busy={busy}>
         {account && (
           <table id="ledger" aria-labelledby={active}>
             <thead>
@@ -592,9 +716,24 @@ export function TradeHistory({
             </tbody>
           </table>
         )}
-        {!rows.length && (
+        {(!rows.length || busy || status === 'error') && (
           <div id="empty" role="status">
             {emptyMessage()}
+            {done && account?.historyCached && (
+              <div>{t('当前显示上次同步的成交记录', 'Showing previously synced trades')}</div>
+            )}
+            {busy && (
+              <Steps
+                flow={done ? 'history' : 'market'}
+                stage={done ? (rounds ? 'settlements' : 'state') : readStage}
+                rounds={rounds}
+              />
+            )}
+            {status === 'error' && onRetry && (
+              <button type="button" onClick={() => onRetry(active)}>
+                {t('重试', 'Retry')}
+              </button>
+            )}
           </div>
         )}
       </div>

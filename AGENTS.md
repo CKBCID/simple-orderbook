@@ -13,7 +13,10 @@ This tree was scaffolded by `cid process new` from the generic example Process i
 |------|------|
 | `Makefile` | Root commands for contract builds, tests, web development and cleanup |
 | `contracts/simple_orderbook/Makefile` | RISC-V compiler flags, Clang selection and binary output |
-| `apps/web/` | React web demo and mock Orderbook adapter |
+| `apps/web/` | React trading UI with in-memory demo, testnet observation and CCC trading |
+| `apps/web/src/adapters/testnet.ts` | Deployment checks, State discovery, live Intentions and wallet balances |
+| `apps/web/src/WalletApp.tsx` | Testnet-only CCC connector and account lifecycle |
+| `apps/web/src/adapters/wallet.ts` | Build unsigned CID orders and timeout refunds, recheck previews and request signatures |
 | `contracts/simple_orderbook/` | On-chain Process **lock** binary + SSRI handlers |
 | `contracts/simple_orderbook/src/main.rs` | Custom entry: 2560 KiB guest heap, Verify root + SSRI method table |
 | `contracts/simple_orderbook/src/ssri.rs` | `Process.new_context`, `Process.batch`, `Process.handle`, `Process.assemble`, `Process.init_state` |
@@ -62,13 +65,24 @@ the sequencer can pass stdout through unchanged.
 
 - **stdin:** a canonically encoded `OrderbookState` table
   (`timeout_blocks`, `xudt_fee_lock`, `pairs`, `fee_rate_permille`) — accepted
-  only when it round-trips byte-for-byte. Anything else (including empty stdin
-  and a bare `instance_salt`) falls back to the default state.
+  only when it round-trips byte-for-byte. Other successfully read input
+  (including empty stdin and a bare `instance_salt`) selects the generic
+  default. A read error or input over 64 KiB returns `ReadFailed`.
 - **stdout:** initial Process **state cell data only** (no lock/type)
 - **Default state:** `timeout_blocks = 25` (~5 min), **no trading pairs**,
-  `fee_rate_permille = 3`. With no pairs nothing settles, so configure the state
-  cell before expecting any match. `cid process state create` runs this method in
-  an embedded CKB-VM and writes the returned bytes as the state cell's data.
+  empty fee lock, `fee_rate_permille = 3`. With no pairs nothing settles, so
+  configure the state cell before expecting any match. The live four-market
+  testnet State was created from canonical bytes for CKB / DOSOPEOPLE, STT,
+  BTTT and ABC. Use the [full token hashes](README.md#testnet-market) to
+  identify these 8-decimal markets. Reject unknown tokens from the testnet
+  xUDT TYPE_ID. Legacy Data1 markets keep 18 decimals. Update `price.rs`,
+  `apps/web/src/domain/tokens.ts`, guest tests and web fixtures together.
+- `cid process state create` runs the deployed binary in an embedded CKB-VM.
+  The original testnet v0.1.0 binary defaults to an empty pair list. Existing
+  State data is immutable. Changing the default affects new instances only.
+  The testnet CID v0.1.5 and Process v0.1.1 migrations retained both code
+  TYPE_IDs. The web app pins the [four-market State](apps/web/README.md#four-testnet-markets)
+  separately because the original empty State is still live.
 - `timeout_blocks` is the **first** field because the CID lock reads it from the
   state cell in a cell dep on `timeout_burn`.
 
@@ -215,6 +229,21 @@ explicitly ask for one. How `--payload-hex` is produced is the caller’s job.
 
 ## Build and test
 
+For web data changes, run `pnpm check:web`. Use `?source=testnet` for the
+testnet path. The disconnected view and watch address stay read-only. Enable
+signing only for the pinned testnet deployment with a connected CCC signer.
+Revalidate genesis, deployment, market, owner, funding and the live order before
+signing. For timeout refunds use the latest State OutPoint and the current
+order Cell’s confirmation height. Poll uncertain broadcasts by hash.
+
+Keep tests offline with Rust-generated Molecule
+vectors and fixture RPC responses. Never substitute demo orders for unavailable
+chain data. Keep the code TYPE_ID and State TYPE_ID distinct. The latter is
+the CID lock args prefix. The wallet tests pin the actual CCC outputs in
+`tests/fixtures/ccc-testnet.txt`. If intentionally changing the format, review
+the updated vectors with both `make test-e2e` and the optional real CID test
+in [README](README.md). See [web configuration](apps/web/README.md#ckb-testnet).
+
 Run the root Makefile targets from the repository root. Use stable Rust
 (see `rust-toolchain.toml`) and Clang 16+ with RISC-V support. For web commands
 and `make check`, use Node.js 22.13+ and pnpm 10.15.1 and run
@@ -254,9 +283,10 @@ What the e2e suite pins down:
   destination (`BeneficiaryAmountMismatch`), a state recreate that is not the
   canonical plan (`CapacityInsufficient`) and a missing confirmation-height
   header dep (`ReadFailed`).
-- xUDT amounts conserve under the **real** xUDT type script; the Intention lock
-  code is always-success, because the CID lock itself is covered by the
-  dispatcher test suite (`tests/src/process_example.rs`).
+- xUDT amounts conserve under the **real** xUDT type script; the default
+  fixture uses an always-success Intention lock. Run the [additional CID
+  integration test](README.md#testnet-market) with `CID_LOCK_BINARY` set
+  when changing supported assets. Deploy both rebuilt locks for Type xUDT.
 
 ## Customization checklist
 

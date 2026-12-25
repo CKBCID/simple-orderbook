@@ -49,12 +49,16 @@ export function orderProgress(data: Omit<OrderProgress, 'spentInput'>): OrderPro
   return { ...data, spentInput }
 }
 
-export function originalBase(p: OrderProgress) {
-  return p.payAsset === 'CKB' ? p.originalInput : baseForQuote(p.originalInput, p.limitPrice)
+export function originalBase(p: OrderProgress, quoteDecimals?: number) {
+  return p.payAsset === 'CKB'
+    ? p.originalInput
+    : baseForQuote(p.originalInput, p.limitPrice, false, quoteDecimals)
 }
 
-export function remainingBase(p: OrderProgress) {
-  return p.payAsset === 'CKB' ? p.remainingInput : baseForQuote(p.remainingInput, p.limitPrice)
+export function remainingBase(p: OrderProgress, quoteDecimals?: number) {
+  return p.payAsset === 'CKB'
+    ? p.remainingInput
+    : baseForQuote(p.remainingInput, p.limitPrice, false, quoteDecimals)
 }
 
 export interface OrderCell extends Liquidity {
@@ -71,8 +75,18 @@ export interface OrderCell extends Liquidity {
   slippageBps: number
   mine: boolean
   cancelRoute?: CancelRoute
+  blocksUntilCancel?: bigint
   // A residual by itself cannot reveal the original size or prior executions.
   history?: OrderProgress
+}
+
+// Local signed output only. A provisional Cell has no height or cancellation route.
+export type PendingOrder = Omit<
+  OrderCell,
+  'confirmationBlock' | 'orderTime' | 'cancelRoute' | 'blocksUntilCancel'
+> & {
+  pendingStatus: 'pending' | 'unknown' | 'indexing'
+  placedAt: string
 }
 
 export function outPointKey({ txHash, index }: OutPoint) {
@@ -83,7 +97,7 @@ export function priorityBlock(cell: OrderCell) {
   return cell.orderTime === 0n ? cell.confirmationBlock : cell.orderTime
 }
 
-export function orderHistory(cell: OrderCell) {
+export function orderHistory(cell: OrderCell | PendingOrder) {
   if (cell.residualSeq !== 0n) return cell.history
   return orderProgress({
     payAsset: cell.side === 'bid' ? 'xUDT' : 'CKB',
@@ -115,20 +129,52 @@ export interface Trade {
 export interface Account {
   address: string
   balances: Balances
+  // Total CKB capacity in watched Cells, including capacity locked with xUDT.
+  ckbCapacity?: bigint
   // Spendable after reserving enough CKB for a new Intention and network fee.
   maxPay: Balances
+  // Occupied shannons for the fixed-width order Cell, keyed by the asset sold.
+  orderCapacity?: Readonly<Record<Asset, bigint>>
   orders: readonly OrderCell[]
+  pendingOrder?: PendingOrder
+  ordersStatus?: 'loading' | 'ready' | 'error'
   trades: readonly Trade[]
-  historyStatus: 'loading' | 'ready' | 'error'
+  historyCached?: boolean
+  historyStatus: 'loading' | 'ready' | 'error' | 'unavailable'
 }
 
 export interface Snapshot {
+  stateOutPoint?: OutPoint
+  readOnly?: boolean
+  walletEnabled?: boolean
   tip?: bigint
   network: string
   market: Market
+  markets?: readonly Market[]
   feePermille: number
   book: Book
   account: Account | null
+}
+
+// Ownership and timeout actions belong to a wallet, not the public depth.
+export function disconnectedSnapshot(snapshot: Snapshot): Snapshot {
+  const clear = (levels: Book['asks']) =>
+    levels.map((level) => ({
+      ...level,
+      cells: level.cells.map((cell) => {
+        if (!cell.mine) return cell
+        const copy = { ...cell, mine: false }
+        delete copy.cancelRoute
+        delete copy.blocksUntilCancel
+        return copy
+      }),
+    }))
+  return {
+    ...snapshot,
+    readOnly: true,
+    account: null,
+    book: { ...snapshot.book, asks: clear(snapshot.book.asks), bids: clear(snapshot.book.bids) },
+  }
 }
 
 // Only normalized values cross the write boundary, never a form or formatted amounts.

@@ -400,6 +400,72 @@ small,
   flex: none;
   min-height: 28px;
 }
+.demo-footer a,
+.testnet-info a {
+  color: var(--g);
+  white-space: nowrap;
+  text-underline-offset: 3px;
+}
+.demo-footer details {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.demo-footer summary {
+  cursor: pointer;
+}
+.testnet-status {
+  width: min(480px, 100% - 32px);
+  margin: auto;
+  background: var(--bg);
+  overflow: hidden;
+  border: 2px solid var(--case);
+  border-radius: 10px;
+  box-shadow:
+    0 4px var(--case),
+    0 7px var(--cast);
+}
+.testnet-status .garden {
+  display: block;
+  width: 100%;
+  height: auto;
+  stroke: none;
+  border-bottom: 2px solid var(--case);
+}
+.testnet-info {
+  display: grid;
+  gap: 14px;
+  padding: min(6vw, 24px);
+  color: var(--mut);
+  overflow-wrap: anywhere;
+}
+.testnet-info h1 {
+  color: var(--txt);
+  font-size: 21px;
+  text-wrap: balance;
+}
+.testnet-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+}
+.state-info {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+.state-info dd {
+  margin: 4px 0 0;
+  color: var(--txt);
+  font-weight: 700;
+}
+.testnet-info .retry {
+  padding: 10px 18px;
+  font-weight: 700;
+  color: var(--ink);
+  background: var(--fill);
+  clip-path: var(--tile);
+}
 .status {
   background: var(--back);
   text-align: center;
@@ -480,6 +546,57 @@ dialog.panel {
 dialog.panel::backdrop {
   background: #051b1470;
   backdrop-filter: blur(3px);
+}
+html:has(.wait-dialog[open]) {
+  overflow: hidden;
+}
+dialog.panel.wait-dialog {
+  width: min(312px, calc(100vw - 40px));
+  padding: 28px 20px 24px;
+  text-align: center;
+  border: 2px solid var(--case);
+  box-shadow:
+    0 4px var(--case),
+    0 7px var(--cast);
+}
+.wait-dialog p {
+  margin-top: 7px;
+}
+.wait-dots {
+  display: flex;
+  justify-content: center;
+  gap: 7px;
+  margin-bottom: 19px;
+}
+.wait-dots i {
+  width: 10px;
+  height: 10px;
+  background: var(--cube-green);
+  box-shadow: 0 3px var(--flag);
+  border-radius: 2px;
+}
+.wait-dots i:nth-child(2) {
+  background: var(--cube-lite);
+  animation-delay: 120ms;
+}
+.wait-dots i:nth-child(3) {
+  background: var(--hot);
+  animation-delay: 240ms;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wait-dots i {
+    animation: wait-bounce 1s ease-in-out infinite;
+  }
+}
+@keyframes wait-bounce {
+  0%,
+  45%,
+  100% {
+    transform: translateY(0);
+  }
+  22% {
+    transform: translateY(-6px);
+  }
 }
 dialog h2 {
   font-size: 19px;

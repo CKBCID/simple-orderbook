@@ -27,7 +27,7 @@ use ckb_std::ckb_types::prelude::*;
 use serde::{Deserialize, Serialize};
 use simple_orderbook_policy::{
     fee_from_tx_molecule_len, occupied_capacity_shannons, packed_script_args_len, plan_settlement,
-    ProcessLockArgs, SettleInput, SettlementOutput, SettlementPlan, CKB_TYPE_HASH,
+    OrderbookState, ProcessLockArgs, SettleInput, SettlementOutput, SettlementPlan, CKB_TYPE_HASH,
     FEE_RATE_DEFAULT_PERMILLE,
 };
 
@@ -61,42 +61,38 @@ fn decode_context(bytes: &[u8]) -> core::result::Result<RoundContext, ProcessErr
 
 /// SSRI handler for `Process.init_state`.
 ///
-/// Stdin: `instance_salt` (opaque bytes; may be empty), or a canonically
-/// encoded [`simple_orderbook_policy::OrderbookState`] table when the deployer
-/// configures pairs / fee lock / fee rate / timeout up front. Anything else
-/// falls back to the default state (5-minute timeout, no pairs, 3‰ fee), which
-/// settles nothing until the state cell is configured.
+/// A canonical [`OrderbookState`] is accepted only when it round-trips
+/// byte-for-byte. Other input (including empty stdin and a bare instance
+/// salt) selects the generic default: 25-block timeout, no trading pairs,
+/// empty fee lock, and a 3‰ fee. Testnet markets must be supplied as
+/// canonical state bytes.
 /// Stdout: **only** the initial Process state cell data.
 pub fn init_state_handler(
     _src: &SsriSource,
     _args: SsriArgs,
 ) -> core::result::Result<Vec<u8>, ProcessError> {
-    let stdin = read_stdin().unwrap_or_default();
-    let state = match simple_orderbook_policy::decode_state(&stdin) {
-        Ok(state)
-            if simple_orderbook_policy::encode_state(&state)
-                .ok()
-                .as_deref()
-                == Some(&stdin[..]) =>
-        {
-            state
+    let stdin = read_stdin()?;
+    if let Ok(state) = simple_orderbook_policy::decode_state(&stdin) {
+        let encoded =
+            simple_orderbook_policy::encode_state(&state).map_err(|_| ProcessError::ReadFailed)?;
+        if encoded == stdin {
+            return Ok(encoded);
         }
-        _ => default_state(),
-    };
-    simple_orderbook_policy::encode_state(&state).map_err(|_| ProcessError::ReadFailed)
+    }
+    simple_orderbook_policy::encode_state(&default_state()?).map_err(|_| ProcessError::ReadFailed)
 }
 
-fn default_state() -> simple_orderbook_policy::OrderbookState {
-    simple_orderbook_policy::OrderbookState {
+fn default_state() -> Result<OrderbookState, ProcessError> {
+    Ok(OrderbookState {
         timeout_blocks: 25,
         xudt_fee_lock: cid_protocol::Script {
             code_hash: [0u8; 32],
-            hash_type: 1,
+            hash_type: 0,
             args: Vec::new(),
         },
         pairs: Vec::new(),
         fee_rate_permille: FEE_RATE_DEFAULT_PERMILLE,
-    }
+    })
 }
 
 /// SSRI handler for `Process.new_context`.

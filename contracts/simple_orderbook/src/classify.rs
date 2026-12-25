@@ -41,18 +41,10 @@ pub fn classify_packed_intention_excluding(
     let Ok(output) = CellOutput::from_slice(output_bytes) else {
         return FILTER_MALFORMED_CELL;
     };
-    let lock = packed_to_cid_script(&output.lock());
-    let capacity: u64 = output.capacity().unpack();
-    let type_script = output.type_().to_opt().map(|t| {
-        let code_hash: [u8; 32] = t.code_hash().unpack();
-        let hash_type: u8 = t.hash_type().into();
-        (code_hash, hash_type)
-    });
-    let typ_ref = type_script.as_ref().map(|(h, ht)| (h, *ht));
-    classify_intention_excluding_process_lock(
-        &lock,
-        capacity,
-        typ_ref,
+    classify_live_intention_excluding(
+        &output.lock(),
+        output.capacity().unpack(),
+        output.type_().to_opt().as_ref(),
         data,
         process_lock_code_hash,
     )
@@ -92,13 +84,16 @@ pub fn classify_live_intention_excluding(
     let typ = type_script.map(|t| {
         let code_hash: [u8; 32] = t.code_hash().unpack();
         let hash_type: u8 = t.hash_type().into();
-        (code_hash, hash_type)
+        let hash: [u8; 32] = t.calc_script_hash().unpack();
+        (code_hash, hash_type, hash)
     });
-    let typ_ref = typ.as_ref().map(|(h, ht)| (h, *ht));
+    let typ_ref = typ.as_ref().map(|(h, ht, _)| (h, *ht));
+    let type_hash = typ.as_ref().map(|(_, _, hash)| hash);
     classify_intention_excluding_process_lock(
         &cid_lock,
         capacity,
         typ_ref,
+        type_hash,
         data,
         process_lock_code_hash,
     )

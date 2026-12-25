@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::payload::PayloadV0;
 use crate::price::{
-    base_min_for_quote_min, decimals_of, net_after_fee, price_within_slippage,
+    base_min_for_quote_min, decimals_of_live_asset, net_after_fee, price_within_slippage,
     quote_min_for_base_min, type_hash_of_target, CKB_TYPE_HASH,
 };
 use crate::state::{find_pair, OrderbookState, TradingPair};
@@ -68,6 +68,19 @@ impl OpenOrder {
             Err(MatchError::UnsupportedPair)
         }
     }
+}
+
+fn decimals_for_pair_asset(orders: &[OpenOrder], type_hash: &[u8; 32]) -> Option<u32> {
+    if let Some(decimals) = crate::price::decimals_of(type_hash) {
+        return Some(decimals);
+    }
+    orders.iter().find_map(|order| {
+        if &order.current_asset == type_hash {
+            decimals_of_live_asset(type_hash, order.type_script.as_deref())
+        } else {
+            None
+        }
+    })
 }
 
 pub fn effective_order_time(order_time: u64, confirmation_block_number: u64) -> u64 {
@@ -261,8 +274,12 @@ pub fn match_window(
             let ask = &orders[ai];
             let bid = &orders[bi];
             let pair = &state.pairs[ask_pair];
-            let b_dec = decimals_of(&pair.base);
-            let q_dec = decimals_of(&pair.quote);
+            let Some(b_dec) = decimals_for_pair_asset(orders, &pair.base) else {
+                continue;
+            };
+            let Some(q_dec) = decimals_for_pair_asset(orders, &pair.quote) else {
+                continue;
+            };
 
             // Cross if bid.price >= ask.price.
             if bid.payload.price < ask.payload.price {
@@ -411,6 +428,19 @@ mod tests {
         }
     }
 
+    fn packed_data1_xudt() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&85u32.to_le_bytes());
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&48u32.to_le_bytes());
+        v.extend_from_slice(&49u32.to_le_bytes());
+        v.extend_from_slice(&cid_protocol::XUDT_CODE_HASH);
+        v.push(cid_protocol::SCRIPT_HASH_TYPE_DATA1);
+        v.extend_from_slice(&32u32.to_le_bytes());
+        v.extend_from_slice(&[0x22; 32]);
+        v
+    }
+
     fn order(
         index: usize,
         side_sell_base: bool,
@@ -446,7 +476,11 @@ mod tests {
                 args: alloc::vec![],
             },
             capacity: 0,
-            type_script: None,
+            type_script: if side_sell_base {
+                None
+            } else {
+                Some(packed_data1_xudt())
+            },
             occupied_capacity: 0,
         }
     }
@@ -643,6 +677,7 @@ mod tests {
         ask.current_asset = xudt_a;
         ask.payload.target = crate::TargetAsset::Xudt(xudt_b);
         ask.payload.slippage_bps = 10_000;
+        ask.type_script = Some(packed_data1_xudt());
 
         let mut bid = order(1, false, 150_000_000, 1, 101, 1);
         bid.current_asset = xudt_b;

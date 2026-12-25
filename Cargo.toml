@@ -14,12 +14,12 @@ members = [
 ]
 
 [workspace.dependencies]
-# Pinned to dispatcher rev 9259c67 (`get_transaction` returns the committed
-# block number and distinguishes ItemMissing from Unavailable).
-cid-protocol = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "9259c677a84ac075392e264b93b6573a180cefcf", package = "cid-protocol" }
-cid-intention-filter = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "9259c677a84ac075392e264b93b6573a180cefcf", package = "cid-intention-filter" }
+# Pinned to dispatcher rev d27bff1 (PR #33). `cid-protocol` gates the testnet
+# xUDT TYPE_ID behind the `testnet` feature; this Process trades that TYPE_ID.
+cid-protocol = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "d27bff1b8ef55d63ccf811735ebf725052cb4e2f", package = "cid-protocol", features = ["testnet"] }
+cid-intention-filter = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "d27bff1b8ef55d63ccf811735ebf725052cb4e2f", package = "cid-intention-filter", features = ["testnet"] }
 # Offline SSRI host used by the guest-level e2e tests (tests/).
-cid-process-executor = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "9259c677a84ac075392e264b93b6573a180cefcf", package = "cid-process-executor" }
+cid-process-executor = { git = "https://github.com/CKBCID/ckb-common-intention-dispatcher", rev = "d27bff1b8ef55d63ccf811735ebf725052cb4e2f", package = "cid-process-executor", features = ["testnet"] }
 
 ckb-cinnabar-verifier = { git = "https://github.com/ashuralyk/ckb-cinnabar", rev = "8cd49b0dea7306c61d2977a660491f896440251b" }
 # CKB-VM simulator + FakeRpc for the guest-level e2e tests (tests/).

@@ -1,4 +1,13 @@
-import type { CancelRequest, CancelRoute, OrderRequest, OutPoint, Snapshot } from '../domain/market'
+import type {
+  CancelRequest,
+  CancelRoute,
+  Market,
+  OrderRequest,
+  OutPoint,
+  Snapshot,
+  Trade,
+} from '../domain/market'
+import type { Report } from '../domain/progress'
 import type { Balances, Estimate } from '../domain/quote'
 
 export interface OrderPreview {
@@ -21,27 +30,45 @@ export interface CancelPreview {
   timeoutHeight: bigint
 }
 
-export type TxStatus = 'pending' | 'committed' | 'rejected' | 'unknown'
+export type TxStatus = 'pending' | 'indexing' | 'committed' | 'rejected' | 'unknown'
 
 export interface TxReceipt {
   txHash: string
   status: TxStatus
   orderOutPoint?: OutPoint
+  orderCapacity?: bigint
   block?: bigint
 }
 
 export interface OrderbookAdapter {
   readonly mode: 'mock' | 'on-chain'
   readonly exampleSize?: bigint
-  read(signal: AbortSignal): Promise<Snapshot>
+  readonly deploymentTxHash?: string
+  readonly walletAddress?: string
+  // The quick read reuses public depth while the full, coherent read runs.
+  cachedMarket?(): { snapshot: Snapshot; savedAt: number } | undefined
+  readWallet?(market: Snapshot, signal: AbortSignal, report?: Report): Promise<Snapshot>
+  readOrderTimes?(heights: readonly bigint[], signal: AbortSignal): Promise<Map<bigint, string>>
+  readHistory?(
+    state: OutPoint,
+    quote: string,
+    signal: AbortSignal,
+    progress?: (rounds: number) => void,
+  ): Promise<Trade[]>
+  read(signal: AbortSignal, report?: Report): Promise<Snapshot>
+  forMarket?(market: Market): OrderbookAdapter
   subscribe?(invalidate: () => void): () => void
 
   // Preflights are read-only. A write must recheck the request against fresh state.
-  prepareOrder(order: OrderRequest, signal?: AbortSignal): Promise<OrderPreview>
-  placeOrder(order: OrderRequest): Promise<TxReceipt>
-  prepareCancel?(order: CancelRequest, signal?: AbortSignal): Promise<CancelPreview>
-  cancelOrder?(order: CancelRequest): Promise<TxReceipt>
+  prepareOrder(order: OrderRequest, signal?: AbortSignal, report?: Report): Promise<OrderPreview>
+  placeOrder(order: OrderRequest, report?: Report): Promise<TxReceipt>
+  prepareCancel?(
+    order: CancelRequest,
+    signal?: AbortSignal,
+    report?: Report,
+  ): Promise<CancelPreview>
+  cancelOrder?(order: CancelRequest, report?: Report): Promise<TxReceipt>
 
   // An ambiguous broadcast returns its hash with status 'unknown'. Never replay it.
-  getTransactionStatus(txHash: string, signal?: AbortSignal): Promise<TxStatus>
+  getTransactionStatus(txHash: string, signal?: AbortSignal, indexedTip?: bigint): Promise<TxStatus>
 }

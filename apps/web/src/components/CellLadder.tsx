@@ -1,3 +1,4 @@
+import { useMarketUnits } from './MarketUnits'
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { type Book, outPointKey } from '../domain/market'
 import { decimals, formatUnits, priceText } from '../domain/quote'
@@ -27,6 +28,7 @@ const quantity = (value: bigint) => formatUnits(value, decimals.CKB, 0, true)
 
 function BookSide({ side, levels, maxDepth, visible, price, onPick, inspect }: SideProps) {
   const { t } = useLanguage()
+  const { symbols } = useMarketUnits()
   const sell = side === 'asks'
   const list = useRef<HTMLDivElement>(null)
   const lastPrice = useRef<bigint | null>(null)
@@ -88,8 +90,8 @@ function BookSide({ side, levels, maxDepth, visible, price, onPick, inspect }: S
               className="level"
               data-price={value}
               aria-current={cell.price === price || undefined}
-              title={t('填入限价 ', 'Use limit price ') + value + ' xUDT'}
-              aria-label={`${label} ${value} xUDT · ${size} CKB · ${t('累计', 'Total')} ${cumulative} CKB · ${t('填入限价', 'Set limit')}`}
+              title={t('填入限价 ', 'Use limit price ') + value + ' ' + symbols.xUDT}
+              aria-label={`${label} ${value} ${symbols.xUDT} · ${size} CKB · ${t('累计', 'Total')} ${cumulative} CKB · ${t('填入限价', 'Set limit')}`}
               onClick={() => onPick(value)}
             >
               <span className="cell-side">
@@ -134,6 +136,7 @@ export function CellLadder({
   sourceLabel,
 }: LadderProps) {
   const { t } = useLanguage()
+  const { symbols } = useMarketUnits()
   const [point, setPoint] = useState<string | null>(null)
   const selected =
     point &&
@@ -146,7 +149,9 @@ export function CellLadder({
     <div id="ladder" hidden={!visible}>
       <div className="cell-head">
         <span>{t('方向', 'Side')}</span>
-        <span>{t('价格', 'Price')} (xUDT)</span>
+        <span>
+          {t('价格', 'Price')} ({symbols.xUDT})
+        </span>
         <span>{t('数量', 'Size')} (CKB)</span>
         <span className="cell-total">{t('累计', 'Total')} (CKB)</span>
         <span>{t('链上定位', 'Cell OutPoint')}</span>
@@ -159,11 +164,15 @@ export function CellLadder({
             data-trend={book.trend}
             disabled={last === null}
             onClick={() => last !== null && onPick(last)}
-            title={last === null ? undefined : t('填入限价 ', 'Use limit price ') + last + ' xUDT'}
+            title={
+              last === null
+                ? undefined
+                : t('填入限价 ', 'Use limit price ') + last + ' ' + symbols.xUDT
+            }
           >
             {t('最新价', 'Last price')}
             <strong>{last ?? '—'}</strong>
-            {last && 'xUDT'}
+            {last && symbols.xUDT}
             {last && book.trend !== 'flat' && <Icon name="upRight" />}
           </button>
         </div>

@@ -56,8 +56,11 @@ and the Process lock. The lock arguments specify which CID lock the Process
 accepts. At setup, the operator calls the off-chain SSRI method
 [`Process.init_state`](../contracts/simple_orderbook/src/ssri.rs) to generate
 the initial [`OrderbookState`](../crates/simple-orderbook-policy/src/state.rs)
-data. Its defaults are a 25-block timeout, a 3‰ fee and **no pairs**.
-The operator must configure trading pairs at creation for orders to settle.
+data. For empty input or an instance salt, the current binary initializes
+the four [testnet CKB / xUDT markets](../README.md#testnet-market) with a 25-block
+timeout and a 3‰ fee. A canonical state supplied at creation overrides those
+defaults. The original testnet v0.1.0 binary defaults to zero pairs. A change
+to the initializer leaves existing State Cells unchanged.
 
 The trader signs a funding transaction that creates an Intention Cell.
 Its CID lock arguments bind three pieces of information together.
@@ -69,8 +72,10 @@ Its CID lock arguments bind three pieces of information together.
 | `entry.payload.data` | Order terms encoded as [`PayloadV0`](../crates/simple-orderbook-policy/src/payload.rs), including the version, target asset, limit price, slippage in basis points, residual sequence and order time. |
 
 The State Cell lists each pair as two type hashes, with the all-zero hash
-representing CKB. One base unit costs `price / 10^8` quote units. CKB uses
-8 decimal places and xUDT uses 18. Slippage applies to net receipts after
+representing CKB. One base unit costs `price / 10^8` quote units. CKB and the
+four default tokens use 8 decimal places. Legacy Data1 xUDT markets use 18.
+The Process resolves precision by [full type script hash](../crates/simple-orderbook-policy/src/price.rs)
+without adding fields to the State. Slippage applies to net receipts after
 fees. Both parties must receive at least one minimum unit.
 
 The **Cell itself supplies the amount**. For a CKB base and xUDT quote,
@@ -158,7 +163,7 @@ the five outputs and the commands to replay the guest transaction.
 
 A refund spends the **current** Intention and returns assets to its
 `user_lock`. It leaves the State Cell unspent. The
-[CID lock pinned by this project](https://github.com/CKBCID/ckb-common-intention-dispatcher/blob/9259c677a84ac075392e264b93b6573a180cefcf/README.md#how-it-works)
+[CID lock pinned by this project](https://github.com/CKBCID/ckb-common-intention-dispatcher/blob/d27bff1b8ef55d63ccf811735ebf725052cb4e2f/README.md#how-it-works)
 selects the refund path from the transaction's inputs and outputs.
 
 | CID path | Conditions and result |
