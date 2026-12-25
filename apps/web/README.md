@@ -212,11 +212,10 @@ curl -fsS -X POST http://127.0.0.1:9101/v1/processes \
 curl -fsS http://127.0.0.1:9101/v1/processes/0xaa550aa78a4fc20d91beccf43069edbe0cd487188996e6c9c224fc7798796c16
 ```
 
-The [pnpm patch](../../patches/@ckb-cid__intention-ccc@0.1.0.patch) backports
-the CID SDK’s testnet Type xUDT and State timeout support to the published
-0.1.0 package. It also exposes the two unsigned builders so preview and
-submission can share validation before CCC signs. Remove the patch when
-upgrading to a release with equivalent APIs and rerun the shared vectors.
+The web app uses published `@ckb-cid/intention-ccc` 0.1.2 for testnet Type
+xUDT, State timeout support, and the unsigned builders `buildCompletedIntentionTx`
+and `buildTimeoutReclaimTx`. Preview and submission share those builders so
+validation happens before CCC signs.
 
 Address balances exclude capacity held in typed Cells and active orders.
 On the pinned deployment the wallet history follows committed State
