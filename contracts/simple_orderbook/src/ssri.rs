@@ -17,7 +17,7 @@ use cid_intention_filter::{
 use cid_protocol::{CidArgs, TYPE_ID_CODE_HASH};
 use ckb_cinnabar_verifier::ssri::{SsriArgs, SsriSource};
 use ckb_ssri_std::indexer::{
-    Order as IndexerOrder, Script as IndexerScript, ScriptType, SearchKey,
+    Order as IndexerOrder, Script as IndexerScript, ScriptType, SearchKey, SearchKeyFilter,
 };
 use ckb_std::ckb_types::packed::{
     Byte32, Bytes, CellInput, CellOutput, OutPoint, RawTransaction, Script, Transaction,
@@ -1393,6 +1393,10 @@ fn read_assemble_context(args: SsriArgs) -> core::result::Result<Vec<u8>, Proces
     Err(ProcessError::ReadFailed)
 }
 
+// Use the deployment's code identity only to narrow the indexer search.
+// All instance salts share this prefix. Only the State type hash selects one.
+const PROCESS_CODE_HASH: [u8; 32] = *include_bytes!(concat!(env!("OUT_DIR"), "/process_code_hash"));
+
 /// Locate the live Process state cell whose TYPE_ID script hash equals
 /// `process_type_hash`. Matches indexer page metadata before loading live data.
 fn find_process_state(
@@ -1400,13 +1404,20 @@ fn find_process_state(
 ) -> core::result::Result<(OutPoint, HostCell), ProcessError> {
     let search_key = SearchKey {
         script: IndexerScript {
-            code_hash: TYPE_ID_CODE_HASH,
-            hash_type: 1, // ScriptHashType::Type
+            code_hash: PROCESS_CODE_HASH,
+            hash_type: cid_protocol::SCRIPT_HASH_TYPE_TYPE,
             args: Vec::new(),
         },
-        script_type: ScriptType::Type,
+        script_type: ScriptType::Lock,
         script_search_mode: None, // prefix default
-        filter: None,
+        filter: Some(SearchKeyFilter {
+            script: Some(IndexerScript {
+                code_hash: TYPE_ID_CODE_HASH,
+                hash_type: cid_protocol::SCRIPT_HASH_TYPE_TYPE,
+                args: Vec::new(),
+            }),
+            ..Default::default()
+        }),
         with_data: Some(false),
         group_by_transaction: None,
     };

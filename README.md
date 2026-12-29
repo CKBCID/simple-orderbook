@@ -159,6 +159,15 @@ for the host policy tests. Run `make test-e2e` for the offline suite, which
 builds the contract first. To select a specific compiler, use
 `make build CLANG=clang-18`.
 
+`Process.assemble` searches by Process lock prefix and checks the full State
+TYPE_ID script hash for each candidate. SSRI does not supply the running
+lock script, so the build defaults to the testnet Process code identity.
+For another deployment, run `ORDERBOOK_PROCESS_CODE_HASH=0x… make build`
+with the 32-byte script hash of the **code cell's TYPE_ID** (the State lock's
+`code_hash`). All instance salts under that code share one build. A binary
+built for a different code identity will report a missing State. The offline
+suite uses the default testnet identity.
+
 A local rebuild is not expected to match the deployed
 [Orderbook v0.1.1](https://testnet.explorer.nervos.org/transaction/0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd)
 data hash unless it uses the same Rust and Clang versions as that deploy.

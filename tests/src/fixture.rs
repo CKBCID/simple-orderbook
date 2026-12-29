@@ -33,6 +33,9 @@ use simple_orderbook_policy::{
 
 /// Guest binary name (`build/release/<name>`).
 pub const GUEST_CONTRACT: &str = "simple_orderbook";
+/// Testnet Process code TYPE_ID args used by the simulator.
+pub const PROCESS_CODE_ID: &str =
+    "fc489482f0bdcbc0837dddaccf8d4380faf2504de839af3019e3fe1202efd4c5";
 /// Vendored xUDT binary name (`tests/binaries/<name>`).
 pub const XUDT_CONTRACT: &str = "xudt";
 
@@ -108,9 +111,17 @@ impl Scenario {
         let cid_hash_type: u8 = always_success.hash_type().into();
         assert_eq!(cid_hash_type, cid_protocol::SCRIPT_HASH_TYPE_DATA1);
 
+        let code_id = PROCESS_CODE_ID
+            .parse::<ckb_cinnabar_calculator::re_exports::ckb_types::H256>()
+            .unwrap();
+        let process_code = Script::new_builder()
+            .code_hash(TYPE_ID_CODE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(code_id.as_bytes().pack())
+            .build();
         let process_lock = Script::new_builder()
-            .code_hash(blake2b_256(&guest).pack())
-            .hash_type(ScriptHashType::Data1)
+            .code_hash(process_code.calc_script_hash())
+            .hash_type(ScriptHashType::Type)
             .args(
                 ProcessLockArgs::new(cid_code_hash, cid_hash_type, vec![0x01])
                     .encode()
