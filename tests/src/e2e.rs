@@ -29,11 +29,13 @@ use ckb_cinnabar_calculator::{
 };
 use simple_orderbook_policy::{
     decode_state, encode_state, fee_from_tx_molecule_len, occupied_capacity_shannons,
-    parse_xudt_amount, OrderbookState, PayloadV0, TargetAsset, TradingPair, CKB_TYPE_HASH,
-    FEE_RATE_DEFAULT_PERMILLE, PRICE_SCALE,
+    parse_xudt_amount, OrderbookState, PayloadV0, ProcessLockArgs, TargetAsset, TradingPair,
+    CKB_TYPE_HASH, FEE_RATE_DEFAULT_PERMILLE, PRICE_SCALE,
 };
 
-use crate::fixture::{guest_binary, Scenario, BID_AMOUNT, CKB, GUEST_CONTRACT, XUDT_CONTRACT};
+use crate::fixture::{
+    guest_binary, Scenario, BID_AMOUNT, CKB, GUEST_CONTRACT, PROCESS_CODE_ID, XUDT_CONTRACT,
+};
 
 /// Cycle budget for one simulated transaction.
 const MAX_CYCLES: u64 = 100_000_000;
@@ -88,9 +90,7 @@ fn attach_deps(scenario: &Scenario, rpc: &FakeRpcClient, skeleton: &mut Transact
         Box::new(AddFakeContractCelldep {
             name: GUEST_CONTRACT.to_string(),
             contract_data: scenario.guest.clone(),
-            type_id_args: (u8::from(scenario.process_lock.hash_type())
-                == cid_protocol::SCRIPT_HASH_TYPE_TYPE)
-                .then(|| PROCESS_CODE_ID.parse().unwrap()),
+            type_id_args: Some(PROCESS_CODE_ID.parse().unwrap()),
         }),
         Box::new(AddFakeAlwaysSuccessCelldep {}),
         Box::new(AddFakeContractCelldep {
@@ -351,9 +351,8 @@ fn init_state_four_eight_decimal_markets_settle_and_verify() {
     }
 }
 
-// The testnet code TYPE_IDs used in the CCC output vectors. The State
+// The testnet CID code TYPE_ID used in the CCC output vectors. The State
 // TYPE_ID and lock (including instance salt) are read from the first Cell.
-const PROCESS_CODE_ID: &str = "fc489482f0bdcbc0837dddaccf8d4380faf2504de839af3019e3fe1202efd4c5";
 const CID_CODE_ID: &str = "dfe0a1416c7373e8aaae5257445e940b6ff08e9cbc62ebca8541d28997370f25";
 
 fn ccc_scenarios() -> Vec<Scenario> {
@@ -397,6 +396,90 @@ fn ccc_scenarios() -> Vec<Scenario> {
     }
     assert!(cells.next().is_none());
     scenarios
+}
+
+#[test]
+fn assemble_finds_state_after_unrelated_type_ids_and_other_instances() {
+    let scenario = ccc_scenarios().remove(0);
+    let feed = scenario.feed();
+    let expected = assemble(&scenario, &feed).expect("baseline settlement");
+    let host = scenario.mock_host();
+
+    // MockHost sorts by the primary script. Zero-prefixed TYPE_ID args
+    // precede the real State, as do the smaller instance salts on its lock.
+    const UNRELATED: u32 = 1024;
+    let mut lock_args = ProcessLockArgs::decode(&scenario.process_lock.args().raw_data()).unwrap();
+    for i in 0..UNRELATED + 16 {
+        let mut args = [0; 32];
+        args[28..].copy_from_slice(&i.to_be_bytes());
+        let typ = scenario
+            .process_type
+            .clone()
+            .as_builder()
+            .args(args)
+            .build();
+        let lock = if i < UNRELATED {
+            scenario.ask.cell.output.lock()
+        } else {
+            lock_args.instance_salt = (i - UNRELATED).to_be_bytes().to_vec();
+            scenario
+                .process_lock
+                .clone()
+                .as_builder()
+                .args(lock_args.encode().unwrap().pack())
+                .build()
+        };
+        let output = scenario
+            .state_cell
+            .output
+            .clone()
+            .as_builder()
+            .lock(lock)
+            .type_(Some(typ).pack())
+            .build();
+        let op = PackedOutPoint::new_builder()
+            .tx_hash([0x42; 32].pack())
+            .index(i)
+            .build();
+        host.insert_cell_bytes(
+            op.as_slice(),
+            output.as_slice(),
+            scenario.state_cell.data.clone(),
+        )
+        .unwrap();
+    }
+
+    let actual = assemble_with_host(&scenario, &feed, host.clone()).expect("settlement");
+    assert_eq!(actual.as_molecule_bytes(), expected.as_molecule_bytes());
+    assert!(assemble_with_host(&scenario, &feed[..1], host).is_none());
+}
+
+#[test]
+fn assemble_distinguishes_missing_state_from_spent_counterparty() {
+    let scenario = Scenario::build();
+    let context =
+        handle_with_host_result(&scenario, &scenario.feed()[..1], scenario.mock_host()).unwrap();
+    let host = MockHost::new();
+    host.insert_cell_bytes(
+        scenario.ask.out_point.as_slice(),
+        scenario.ask.cell.output.as_slice(),
+        scenario.ask.cell.data.clone(),
+    )
+    .unwrap();
+    let executor = ProcessExecutor::new(scenario.guest.clone());
+    assert!(matches!(
+        executor.assemble(&context, host.clone()),
+        Err(ExecutorError::Incompatible(ERROR_READ_FAILED))
+    ));
+
+    // Both were selected, but the bid has since been spent.
+    host.insert_cell_bytes(
+        scenario.state_out_point.as_slice(),
+        scenario.state_cell.output.as_slice(),
+        scenario.state_cell.data.clone(),
+    )
+    .unwrap();
+    assert!(assemble_with_host(&scenario, &scenario.feed(), host).is_none());
 }
 
 #[test]
@@ -2802,7 +2885,7 @@ fn attach_deps_for(
         Box::new(AddFakeContractCelldep {
             name: GUEST_CONTRACT.to_string(),
             contract_data: scenario.guest.clone(),
-            type_id_args: None,
+            type_id_args: Some(PROCESS_CODE_ID.parse().unwrap()),
         }),
         Box::new(AddFakeAlwaysSuccessCelldep {}),
         Box::new(AddFakeContractCelldep {

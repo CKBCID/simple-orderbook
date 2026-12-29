@@ -154,10 +154,12 @@ the sequencer can pass stdout through unchanged.
   `Transaction` (`inputs`, `outputs`, `outputs_data`, `cell_deps`,
   `header_deps`, `witnesses`)
 - May spend all, some, or none of the Intentions that were fed this round.
-- Locates the live Process state cell via host indexer search (TYPE_ID prefix
-  matched to Intention `process_type_hash`). Intention inputs are loaded live;
-  a failed lookup aborts the round. Context output/data that disagree with the
-  live cell are skipped. Residuals are provenance-checked the same way as in
+- Locates the live Process state cell via host indexer search (build-time
+  Process lock code prefix, TYPE_ID filter, then full type script hash matched
+  to Intention `process_type_hash`). See [build configuration](README.md#rust-build-and-tests)
+  for `ORDERBOOK_PROCESS_CODE_HASH` when targeting another deployment.
+  Intention inputs are loaded live. Spent or unknown inputs and context
+  output/data that disagree with the live cell are skipped. Residuals are provenance-checked the same way as in
   `handle` (live out point / output / data, lineage via `get_transaction`).
 - The scaffold leaves `cell_deps` and `header_deps` empty and charges the
   Process cell for the serialized transaction it returns. The host may merge
