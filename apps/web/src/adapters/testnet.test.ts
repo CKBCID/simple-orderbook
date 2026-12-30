@@ -110,11 +110,25 @@ function chain(states: unknown[] = [state], pages: unknown[][] = [[]]) {
     ...typeId,
     args: '0xfc489482f0bdcbc0837dddaccf8d4380faf2504de839af3019e3fe1202efd4c5',
   }
+  const liveCode = {
+    block_number: '0x1',
+    out_point: {
+      tx_hash: '0x87272eeae98e3d8b6d5ffcb505c82db7cfd82b6785fd7ba9ba637615052a2bfb',
+      index: '0x0',
+    },
+    output: {
+      lock: { code_hash: hash('00'), hash_type: 'type', args: '0x' },
+      capacity: '0x174876e800',
+      type: code,
+    },
+    output_data: '0x',
+  }
   const calls: string[] = []
   const results: Record<string, unknown> = {
     get_blockchain_info: { chain: 'ckb_testnet' },
-    get_live_cell: { status: 'live', cell: { output: { type: code } } },
+    get_live_cell: { status: 'dead' },
     get_indexer_tip: tip,
+    liveCode: { objects: [liveCode], last_cursor: '0x' },
   }
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
     const { id, method, params } = JSON.parse(String(init.body))
@@ -123,7 +137,8 @@ function chain(states: unknown[] = [state], pages: unknown[][] = [[]]) {
     if (method === 'get_cells') {
       const [key, , , cursor] = params
       const script = key.script
-      if (script.code_hash === codeHash) result = { objects: states, last_cursor: '0x' }
+      if (key.script_type === 'type') result = results.liveCode
+      else if (script.code_hash === codeHash) result = { objects: states, last_cursor: '0x' }
       else if (script.code_hash === cidHash && script.args === processTypeHash) {
         const page = Number(cursor ?? 0)
         result = {
@@ -136,7 +151,7 @@ function chain(states: unknown[] = [state], pages: unknown[][] = [[]]) {
     if (result === undefined) throw new Error('Unexpected RPC ' + method)
     return Response.json({ jsonrpc: '2.0', id, result })
   })
-  return { calls, results, tip }
+  return { calls, results, tip, liveCode }
 }
 
 const read = (options: Parameters<typeof createTestnetAdapter>[0] = {}) =>
@@ -205,7 +220,7 @@ describe('CKB testnet order book', () => {
   it('reports code-only deployment without fabricating a market or querying Intentions', async () => {
     const { calls } = chain([])
     await expect(read()).rejects.toMatchObject({ reason: 'no-state', tip: 64n })
-    expect(calls.filter((method) => method === 'get_cells')).toHaveLength(1)
+    expect(calls.filter((method) => method === 'get_cells')).toHaveLength(2)
   })
 
   it('selects the four-pair State after the in-place CID and Process migrations', async () => {
@@ -308,16 +323,49 @@ describe('CKB testnet order book', () => {
         pairCount: 0,
       },
     })
-    expect(calls.filter((method) => method === 'get_cells')).toHaveLength(1)
+    expect(calls.filter((method) => method === 'get_cells')).toHaveLength(2)
     await expect(read({ processTypeHash: txHash })).rejects.toMatchObject({ reason: 'no-state' })
     tip.block_number = '0x1666909'
     await expect(read({ processTypeHash: instance })).rejects.toThrow(/indexed block/i)
   })
 
+  it('requires exactly one matching live code outpoint across pages', async () => {
+    const { results, liveCode } = chain([])
+    const adapter = createTestnetAdapter()
+    const refresh = () => adapter.read(new AbortController().signal)
+    await expect(refresh()).rejects.toMatchObject({ reason: 'no-state' })
+    expect(adapter.deploymentTxHash).toBe(liveCode.out_point.tx_hash)
+    expect(adapter.deploymentIndex).toBe(0)
+    results.liveCode = { objects: [], last_cursor: '0x' }
+    await expect(refresh()).rejects.toMatchObject({ reason: 'code' })
+    expect(adapter.deploymentTxHash).toBeUndefined()
+    results.liveCode = ([, , , cursor]: unknown[]) => ({
+      objects: [
+        cursor ? { ...liveCode, out_point: { ...liveCode.out_point, index: '0x1' } } : liveCode,
+      ],
+      last_cursor: cursor ? '0x' : '0x01',
+    })
+    await expect(refresh()).rejects.toMatchObject({ reason: 'code' })
+  })
+
   it('requires the right chain, live code identity and State TYPE_ID, and an ordered pair', async () => {
     chain().results.get_blockchain_info = { chain: 'ckb' }
     await expect(read()).rejects.toMatchObject({ reason: 'network' })
-    chain().results.get_live_cell = { status: 'live', cell: { output: { type: typeId } } }
+    chain().results.liveCode = {
+      objects: [
+        {
+          block_number: '0x1',
+          out_point: { tx_hash: hash('87'), index: '0x0' },
+          output: {
+            lock: { code_hash: hash('00'), hash_type: 'type', args: '0x' },
+            capacity: '0x174876e800',
+            type: typeId,
+          },
+          output_data: '0x',
+        },
+      ],
+      last_cursor: '0x',
+    }
     await expect(read()).rejects.toMatchObject({ reason: 'code' })
     chain()
     await expect(read({ processTypeHash: codeHash })).rejects.toMatchObject({ reason: 'no-state' })
@@ -365,6 +413,26 @@ describe('CKB testnet order book', () => {
     expect((await custom.read(new AbortController().signal)).market.processTypeHash).toBe(
       processTypeHash,
     )
+    expect(custom.deploymentTxHash).toBe(options.codeTxHash)
+    expect(custom.deploymentIndex).toBe(3)
+    results.liveCode = ([key]: unknown[]) => {
+      expect(key).toMatchObject({
+        script: { ...typeId, args: '0x' },
+        script_type: 'type',
+        script_search_mode: 'prefix',
+        with_data: false,
+      })
+      return { objects: [{ ...state, output_data: null }], last_cursor: '0x' }
+    }
+    const discovered = createTestnetAdapterFromEnv({
+      VITE_PROCESS_CODE_TYPE_HASH: options.codeTypeHash,
+      VITE_CID_CODE_HASH: newCid,
+    })
+    expect((await discovered.read(new AbortController().signal)).market.quoteTypeHash).toBe(quote)
+    expect(discovered.deploymentTxHash).toBe(state.out_point.tx_hash)
+    const spentPin = chain()
+    spentPin.results.get_live_cell = { status: 'dead' }
+    expect((await read()).market.quoteTypeHash).toBe(quote)
     await expect(read({ ...options, codeIndex: '-1' })).rejects.toMatchObject({ reason: 'config' })
     await expect(read({ ...options, codeTypeHash: codeHash })).rejects.toMatchObject({
       reason: 'code',

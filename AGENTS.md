@@ -57,9 +57,11 @@ cid_code_hash[32] || cid_hash_type[1] || instance_salt[0..]
 Implementations live in `contracts/simple_orderbook/src/ssri.rs`.
 
 Wire codecs use **serde_molecule** (`to_vec` / `from_slice` with `is_struct = false`
-for tables). Context bytes that leave the Process as a return value (or enter
-`assemble`) are **raw** — not wrapped in an extra molecule `bytes` / table — so
-the sequencer can pass stdout through unchanged.
+for tables). `Process.new_context` returns a raw `RoundContext`.
+`Process.handle` stdout is a **HandleResult table** containing the context
+as Molecule `Bytes` and an `assemble` flag. Both the next Handle call and
+Assemble accept either the raw context or the complete HandleResult, so the
+pinned executor can forward stdout unchanged.
 
 ### `Process.init_state`
 
@@ -90,9 +92,9 @@ the sequencer can pass stdout through unchanged.
 
 - **stdin:** empty
 - **stdout:** initial round **context** as raw bytes (Process-internal serde)
-- **Default:** empty `RoundContext` (no selected Intentions).
-- Does **not** use host queries (executor MockHost). Live Process state is
-  resolved later in `assemble`.
+- **Default:** empty `RoundContext` (no scans).
+- Does **not** use host queries. Assemble resolves live Process state and
+  determines each order’s side from the configured trading pairs.
 
 ### `Process.batch`
 
@@ -101,7 +103,8 @@ the sequencer can pass stdout through unchanged.
   - `max_intentions: u32` — max Intentions this round
   - `order: Order` — `Asc` (0) / `Desc` (1), matching CKB indexer order
   - `handle_size: u32` — Intentions per `handle` call
-- **Scaffold default:** `max_intentions = 4`, `order = Asc`, `handle_size = 4`
+- **Default:** `max_intentions = u32::MAX` (scan the full tick), `order = Asc`,
+  `handle_size = 4` (per-call chunk size only)
 
 ### `Process.handle`
 
@@ -109,10 +112,17 @@ the sequencer can pass stdout through unchanged.
   `IntentionList` (hex) — a single-field table wrapping a dynvec of
   `IntentionCell`. Parameters are hex-encoded because Molecule bytes contain
   `0x00`. Missing argv slots return `ReadFailed`.
-- **stdout:** updated context as raw bytes
-- **Host:** must run with a real host (`handle_with_host` /
-  `handle_argv_with_host`). Residuals (`residual_seq > 0`) are provenance-
-  checked via `get_transaction` (syscall 2377): the creating transaction must
+- **stdout:** serde_molecule table (`is_struct = false`)
+  `HandleResult { context: Bytes, assemble: u8 }`.
+  `assemble = 0` continues scanning; `assemble = 1` would enter Assemble
+  early. Orderbook returns `assemble = 0` unless it can prove later
+  Intentions cannot change the settlement. Seeing a crossing pair is not
+  enough: a later order can still be a better match. Default path: scan
+  all, then the backend assembles.
+- **Host:** first orders work with the pinned calculator’s hostless
+  `handle`. Use `handle_with_host` or `handle_argv_with_host` for residuals
+  (`residual_seq > 0`). Handle checks residual provenance via
+  `get_transaction` (syscall 2377). The creating transaction must
   spend this Process's state cell, the output at `out_point.index` must equal
   the live cell, and lineage is walked back to a first order whose confirmation
   height matches the residual's `order_time`. The guest caps the host payload
@@ -134,22 +144,36 @@ the sequencer can pass stdout through unchanged.
   unreadable (oversized / undecodable), are skipped (stay live).
   Transient host/RPC failure aborts the whole round (errno 5 / `Unavailable`)
   so the backend can retry — it is **not** treated as missing.
-- **Semantics:** Process classifies / selects Intentions and updates context.
-  The sequencer is only an engine — it feeds cells and forwards context; it
-  does **not** run business classification. Selected order is the actual feed
-  order; invalid / non-orderbook Intentions are not selected and stay live.
+- **Semantics:** Handle filters the full feed and always returns `assemble = 0`.
+  It records each selectable order in a running digest by State TYPE_ID,
+  including its outpoint, confirmation height and hash of output plus data.
+  The context caches up to 256 fixed-size references (76 bytes each) across
+  all routes. A normal tick targets one State. Mixed feeds are isolated by
+  State, with a safety limit of 64 routes. A missing State does not prevent
+  Assemble from trying a later route.
+- If the cache cannot hold a route, Assemble replays that route from the
+  live CID lock prefix in ascending indexer order. It checks count and digest
+  before matching. A different view returns `HostQueryFailed` for a fresh
+  tick. Replay requires the complete ordered feed and block heights. The
+  pinned offline draft host lacks that metadata, so use a live indexer host
+  for larger rounds. VM cycles and heap still limit the work per Assemble.
 - Each `IntentionCell` is `{ out_point, output, data, confirmation_block_number }`
   (packed molecule OutPoint / CellOutput, cell data, and the block height that
   confirmed the cell). The confirmation height is the first-order time when the
   payload's `order_time` is 0, so the sequencer must feed it from indexer
   metadata — never a hardcoded zero.
-- Two Intentions with the same lock but different out points are both kept;
-  only the settlement limits one spend per lock.
+- Assemble probes crossing orders in price-time and feed order with the
+  settlement planner. It skips unfillable pairs and combines up to two
+  markets (four Intentions) only if both pairs still fill. The live State
+  transaction hash selects the starting market in State pair order. Retries
+  agree on the same State and each settlement supplies a new seed.
 
 ### `Process.assemble`
 
 - **argv:** `argv[1]` = final context bytes (hex). A missing argv slot returns
-  `ReadFailed`.
+  `ReadFailed`. Accepts a raw `RoundContext` or a `HandleResult` whose
+  `context` field holds that table, so a backend that forwards handle stdout
+  unchanged still assembles.
 - **stdout:** empty = **none** (skip this round); otherwise complete molecule
   `Transaction` (`inputs`, `outputs`, `outputs_data`, `cell_deps`,
   `header_deps`, `witnesses`)

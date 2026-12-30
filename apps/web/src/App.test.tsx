@@ -148,12 +148,20 @@ describe('single trading screen', () => {
   })
 
   it('distinguishes missing State Cells from failed reads and an empty book', () => {
+    const liveHash = '0x' + 'ab'.repeat(32)
     const waiting = renderToStaticMarkup(
-      <TestnetStatus error={new TestnetSetupError('no-state', 1234n)} refresh={() => {}} />,
+      <TestnetStatus
+        deploymentTxHash={liveHash}
+        deploymentIndex={3}
+        error={new TestnetSetupError('no-state', 1234n)}
+        refresh={() => {}}
+      />,
     )
     expect(waiting).toContain('未找到状态单元')
     expect(waiting).toContain('1,234')
-    expect(waiting).toContain(deployment.txHash)
+    expect(waiting).toContain(liveHash)
+    expect(waiting).toContain('#3')
+    expect(waiting).not.toContain(deployment.txHash)
     expect(waiting).not.toContain('暂无卖盘')
     const failure = renderToStaticMarkup(
       <TestnetStatus error={new Error('private URL')} refresh={() => {}} />,
