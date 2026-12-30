@@ -117,17 +117,21 @@ async function verifyDeployment(rpc: Rpc, pinned: ReturnType<typeof deploymentFo
     )
     if (code.status !== 'live' || !liveCodeType(code.cell?.output.type, pinned.codeHash))
       throw new TestnetSetupError('code')
-    return
+    return { txHash: pinned.txHash, index: pinned.index }
   }
-  if (pinned.codeHash !== deployment.codeHash) throw new TestnetSetupError('config')
+  // Only the default deployment has known TYPE_ID args. Custom hashes
+  // require scanning TYPE_ID metadata and comparing full script hashes.
+  const known = pinned.codeHash === deployment.codeHash
   const typeId: Script = {
     code_hash: bytesToHex(TYPE_ID_CODE_HASH),
     hash_type: 'type',
-    args: deployment.typeIdArgs,
+    args: known ? deployment.typeIdArgs : '0x',
   }
-  const cells = await rpc.cells(typeId, 'exact', 'type')
-  const live = cells.find((cell) => liveCodeType(cell.output.type, pinned.codeHash))
-  if (!live) throw new TestnetSetupError('code')
+  const live = await rpc.typeCells(typeId, known ? 'exact' : 'prefix', (type) =>
+    liveCodeType(type, pinned.codeHash),
+  )
+  if (live.length !== 1) throw new TestnetSetupError('code')
+  return point(live[0].out_point)
 }
 
 async function discover(
@@ -282,6 +286,7 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
   }
   // Keep the last successful snapshot for this adapter only. A new pair,
   // wallet or endpoint creates a separate adapter. Writes still read live data.
+  let resolvedCode: OutPoint | undefined
   let latest: Snapshot | undefined
   let lastObservation: string | undefined
   function remember(snapshot: Snapshot) {
@@ -361,7 +366,8 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
     const connection = connectionPages.get(signal)
     connectionPages.delete(signal)
     report?.('network')
-    await verifyDeployment(rpc, code)
+    resolvedCode = undefined
+    resolvedCode = await verifyDeployment(rpc, code)
     // get_cells is a live index, not a snapshot. Check the hash as well as the
     // height to catch a reorg, and discard all pages before retrying.
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -442,7 +448,12 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
 
   return {
     mode: 'on-chain',
-    deploymentTxHash: options.codeTxHash || deployment.txHash,
+    get deploymentTxHash() {
+      return resolvedCode?.txHash
+    },
+    get deploymentIndex() {
+      return resolvedCode?.index
+    },
     walletAddress: wallet?.address,
     readOrderTimes: orderTimeReader(url),
     cachedMarket: cache?.load,

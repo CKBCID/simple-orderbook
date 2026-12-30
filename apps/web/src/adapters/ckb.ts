@@ -102,17 +102,19 @@ export function ckbRpc(url: string, signal: AbortSignal) {
     return message.result
   }
 
-  async function cells(
+  type Metadata = Omit<Cell, 'output_data'>
+  async function scan<T extends Metadata>(
     script: Script,
-    mode: 'prefix' | 'exact' = 'prefix',
-    scriptType: 'lock' | 'type' = 'lock',
+    mode: 'prefix' | 'exact',
+    scriptType: 'lock' | 'type',
+    matchType?: (type: Script | null) => boolean,
   ) {
-    const key = { script, script_type: scriptType, script_search_mode: mode, with_data: true }
-    const rows = new Map<string, Cell>()
+    const key = { script, script_type: scriptType, script_search_mode: mode, with_data: !matchType }
+    const rows = new Map<string, T>()
     const cursors = new Set<string>()
     let cursor = ''
     for (;;) {
-      const page = await call<{ objects: Cell[]; last_cursor: string }>(
+      const page = await call<{ objects: T[]; last_cursor: string }>(
         'get_cells',
         key,
         'asc',
@@ -121,13 +123,17 @@ export function ckbRpc(url: string, signal: AbortSignal) {
       )
       if (!Array.isArray(page.objects)) throw new Error('Invalid cell page')
       for (const row of page.objects) {
-        if (
-          typeof row.output_data !== 'string' ||
-          !/^0x(?:[a-f0-9]{2})*$/i.test(row.output_data) ||
-          !row.output?.lock ||
-          row.output.type === undefined
-        )
+        if (!row.output?.lock || row.output.type === undefined)
           throw new Error('Incomplete indexer Cell data')
+        if (matchType) {
+          if (!matchType(row.output.type)) continue
+        } else if (
+          !('output_data' in row) ||
+          typeof row.output_data !== 'string' ||
+          !/^0x(?:[a-f0-9]{2})*$/i.test(row.output_data)
+        ) {
+          throw new Error('Incomplete indexer Cell data')
+        }
         rows.set(outPointKey(point(row.out_point)), row)
       }
       cursor = page.last_cursor
@@ -138,7 +144,24 @@ export function ckbRpc(url: string, signal: AbortSignal) {
     }
     return [...rows.values()]
   }
-  return { call, cells }
+
+  function cells(
+    script: Script,
+    mode: 'prefix' | 'exact' = 'prefix',
+    scriptType: 'lock' | 'type' = 'lock',
+  ) {
+    return scan<Cell>(script, mode, scriptType)
+  }
+
+  function typeCells(
+    script: Script,
+    mode: 'prefix' | 'exact',
+    match: (type: Script | null) => boolean,
+  ) {
+    return scan<Metadata>(script, mode, 'type', match)
+  }
+
+  return { call, cells, typeCells }
 }
 
 export type Rpc = ReturnType<typeof ckbRpc>

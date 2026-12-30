@@ -44,6 +44,7 @@ export interface OrderbookAdapter {
   readonly mode: 'mock' | 'on-chain'
   readonly exampleSize?: bigint
   readonly deploymentTxHash?: string
+  readonly deploymentIndex?: number
   readonly walletAddress?: string
   // The quick read reuses public depth while the full, coherent read runs.
   cachedMarket?(): { snapshot: Snapshot; savedAt: number } | undefined

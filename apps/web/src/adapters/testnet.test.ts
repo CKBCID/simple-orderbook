@@ -151,7 +151,7 @@ function chain(states: unknown[] = [state], pages: unknown[][] = [[]]) {
     if (result === undefined) throw new Error('Unexpected RPC ' + method)
     return Response.json({ jsonrpc: '2.0', id, result })
   })
-  return { calls, results, tip }
+  return { calls, results, tip, liveCode }
 }
 
 const read = (options: Parameters<typeof createTestnetAdapter>[0] = {}) =>
@@ -329,6 +329,25 @@ describe('CKB testnet order book', () => {
     await expect(read({ processTypeHash: instance })).rejects.toThrow(/indexed block/i)
   })
 
+  it('requires exactly one matching live code outpoint across pages', async () => {
+    const { results, liveCode } = chain([])
+    const adapter = createTestnetAdapter()
+    const refresh = () => adapter.read(new AbortController().signal)
+    await expect(refresh()).rejects.toMatchObject({ reason: 'no-state' })
+    expect(adapter.deploymentTxHash).toBe(liveCode.out_point.tx_hash)
+    expect(adapter.deploymentIndex).toBe(0)
+    results.liveCode = { objects: [], last_cursor: '0x' }
+    await expect(refresh()).rejects.toMatchObject({ reason: 'code' })
+    expect(adapter.deploymentTxHash).toBeUndefined()
+    results.liveCode = ([, , , cursor]: unknown[]) => ({
+      objects: [
+        cursor ? { ...liveCode, out_point: { ...liveCode.out_point, index: '0x1' } } : liveCode,
+      ],
+      last_cursor: cursor ? '0x' : '0x01',
+    })
+    await expect(refresh()).rejects.toMatchObject({ reason: 'code' })
+  })
+
   it('requires the right chain, live code identity and State TYPE_ID, and an ordered pair', async () => {
     chain().results.get_blockchain_info = { chain: 'ckb' }
     await expect(read()).rejects.toMatchObject({ reason: 'network' })
@@ -394,6 +413,23 @@ describe('CKB testnet order book', () => {
     expect((await custom.read(new AbortController().signal)).market.processTypeHash).toBe(
       processTypeHash,
     )
+    expect(custom.deploymentTxHash).toBe(options.codeTxHash)
+    expect(custom.deploymentIndex).toBe(3)
+    results.liveCode = ([key]: unknown[]) => {
+      expect(key).toMatchObject({
+        script: { ...typeId, args: '0x' },
+        script_type: 'type',
+        script_search_mode: 'prefix',
+        with_data: false,
+      })
+      return { objects: [{ ...state, output_data: null }], last_cursor: '0x' }
+    }
+    const discovered = createTestnetAdapterFromEnv({
+      VITE_PROCESS_CODE_TYPE_HASH: options.codeTypeHash,
+      VITE_CID_CODE_HASH: newCid,
+    })
+    expect((await discovered.read(new AbortController().signal)).market.quoteTypeHash).toBe(quote)
+    expect(discovered.deploymentTxHash).toBe(state.out_point.tx_hash)
     const spentPin = chain()
     spentPin.results.get_live_cell = { status: 'dead' }
     expect((await read()).market.quoteTypeHash).toBe(quote)

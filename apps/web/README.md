@@ -67,6 +67,9 @@ The [app](src/adapters/testnet.ts) checks the testnet network and the
 live Process code Cell, then searches by Process lock prefix. Unless
 `VITE_PROCESS_CODE_TX_HASH` is set, the live code Cell is resolved by its
 TYPE_ID so a migration that spends the previous out point still verifies.
+The default lookup uses the known TYPE_ID args. Custom code hashes require a
+paginated scan of TYPE_ID metadata and may be slower. Both paths require
+exactly one matching live outpoint. The status link uses that outpoint.
 The public deployment has two State Cells under the same CID and Process code
 identities. The built-in testnet settings select the four-market instance.
 

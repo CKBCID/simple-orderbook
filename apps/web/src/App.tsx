@@ -119,6 +119,7 @@ function Market({ adapter, ...preferences }: Preferences & { adapter: OrderbookA
     return (
       <TestnetStatus
         deploymentTxHash={adapter.deploymentTxHash}
+        deploymentIndex={adapter.deploymentIndex}
         error={readError}
         stage={readStage ?? (!readError ? 'network' : undefined)}
         refresh={refresh}
