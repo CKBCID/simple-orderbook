@@ -71,7 +71,7 @@ The built-in testnet settings select the four-market instance.
 | Cell | Transaction at output 0 | TYPE_ID script hash |
 |---|---|---|
 | CID lock code | [v0.1.5](https://testnet.explorer.nervos.org/transaction/0xaf8b5f1097dcbd4686156ffad14f68827d2423e1c8d187ba193627141aab98fb) | `0xf3f8a56c2594030f99f05b09ff1b6a1b07e6e07ed04309c1c4e246561faad326` |
-| Process code | [v0.1.1](https://testnet.explorer.nervos.org/transaction/0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd) | `0x2147ad4526f95e2a2a0545355c0882f99835d18b30bfb0cb2d314c1af2165943` |
+| Process code | [v0.1.2](https://testnet.explorer.nervos.org/transaction/0x87272eeae98e3d8b6d5ffcb505c82db7cfd82b6785fd7ba9ba637615052a2bfb) | `0x2147ad4526f95e2a2a0545355c0882f99835d18b30bfb0cb2d314c1af2165943` |
 | Orderbook State | [Creation](https://testnet.explorer.nervos.org/transaction/0x3666ac9581e62687fbd5e69bfcc7baa7b46d379d1b98036a5c99b39c3bf58492) | `0xaa550aa78a4fc20d91beccf43069edbe0cd487188996e6c9c224fc7798796c16` |
 
 For a local checkout that pinned the old empty State, update

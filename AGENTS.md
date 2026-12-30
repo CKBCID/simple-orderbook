@@ -80,7 +80,7 @@ the sequencer can pass stdout through unchanged.
 - `cid process state create` runs the deployed binary in an embedded CKB-VM.
   The original testnet v0.1.0 binary defaults to an empty pair list. Existing
   State data is immutable. Changing the default affects new instances only.
-  The testnet CID v0.1.5 and Process v0.1.1 migrations retained both code
+  The testnet CID v0.1.5 and Process v0.1.2 migrations retained both code
   TYPE_IDs. The web app pins the [four-market State](apps/web/README.md#four-testnet-markets)
   separately because the original empty State is still live.
 - `timeout_blocks` is the **first** field because the CID lock reads it from the
