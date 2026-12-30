@@ -104,7 +104,7 @@ the planner skips the token fee. The [guest tests](tests/src/e2e.rs) cover
 both funding levels for every market.
 
 The public testnet migrations to [CID v0.1.5](https://testnet.explorer.nervos.org/transaction/0xaf8b5f1097dcbd4686156ffad14f68827d2423e1c8d187ba193627141aab98fb)
-and [Orderbook v0.1.2](https://testnet.explorer.nervos.org/transaction/0x87272eeae98e3d8b6d5ffcb505c82db7cfd82b6785fd7ba9ba637615052a2bfb)
+and [Orderbook v0.1.1](https://testnet.explorer.nervos.org/transaction/0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd)
 preserved both code TYPE_IDs and changed their code outpoints. The
 [four-market State](https://testnet.explorer.nervos.org/transaction/0x3666ac9581e62687fbd5e69bfcc7baa7b46d379d1b98036a5c99b39c3bf58492)
 was created at output 0 with 591 CKB, including 10 spare CKB. Its
@@ -169,7 +169,7 @@ built for a different code identity will report a missing State. The offline
 suite uses the default testnet identity.
 
 A local rebuild is not expected to match the deployed
-[Orderbook v0.1.2](https://testnet.explorer.nervos.org/transaction/0x87272eeae98e3d8b6d5ffcb505c82db7cfd82b6785fd7ba9ba637615052a2bfb)
+[Orderbook v0.1.1](https://testnet.explorer.nervos.org/transaction/0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd)
 data hash unless it uses the same Rust and Clang versions as that deploy.
 The TYPE_ID code hash stays the on-chain identity; compare a new binary
 against a fresh deploy, not against the historical data hash.

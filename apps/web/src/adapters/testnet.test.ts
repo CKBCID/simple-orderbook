@@ -245,7 +245,7 @@ describe('CKB testnet order book', () => {
     tip.block_number = migrated.block_number
     results.get_live_cell = ([point]: unknown[]) => {
       expect(point).toEqual({
-        tx_hash: '0x87272eeae98e3d8b6d5ffcb505c82db7cfd82b6785fd7ba9ba637615052a2bfb',
+        tx_hash: '0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd',
         index: '0x0',
       })
       return {
@@ -270,7 +270,7 @@ describe('CKB testnet order book', () => {
     const explicit = await createTestnetAdapterFromEnv({
       VITE_PROCESS_CODE_TYPE_HASH: codeHash,
       VITE_PROCESS_CODE_TX_HASH:
-        '0x87272eeae98e3d8b6d5ffcb505c82db7cfd82b6785fd7ba9ba637615052a2bfb',
+        '0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd',
       VITE_PROCESS_CODE_INDEX: '0',
       VITE_CID_CODE_HASH: cidHash,
     }).read(signal)

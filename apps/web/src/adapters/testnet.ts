@@ -32,10 +32,10 @@ import { logTransaction } from './transactionLog'
 import { orderTimeReader } from './orderTimes'
 import { readSettlements } from './settlements'
 
-// deployment/testnet/simple_orderbook.json v0.1.2. Never use this code hash
+// deployment/testnet/simple_orderbook.json v0.1.1. Never use this code hash
 // as an Intention prefix. Each Process instance has its own State TYPE_ID.
 export const deployment = {
-  txHash: '0x87272eeae98e3d8b6d5ffcb505c82db7cfd82b6785fd7ba9ba637615052a2bfb',
+  txHash: '0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd',
   index: 0,
   codeHash: '0x2147ad4526f95e2a2a0545355c0882f99835d18b30bfb0cb2d314c1af2165943',
   typeIdArgs: '0xfc489482f0bdcbc0837dddaccf8d4380faf2504de839af3019e3fe1202efd4c5',
