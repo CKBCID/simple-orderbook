@@ -1203,7 +1203,7 @@ fn handle_selected_with_cycles(
     let ctx = decode_handle_stdout(&context);
     ctx.scans
         .iter()
-        .flat_map(|s| s.orders.chunks_exact(76))
+        .flat_map(|s| s.orders.as_chunks::<76>().0)
         .map(|r| r[..36].to_vec())
         .collect()
 }
