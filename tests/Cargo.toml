@@ -16,3 +16,7 @@ simple-orderbook-policy = { path = "../crates/simple-orderbook-policy" }
 ckb-cinnabar-calculator = { workspace = true }
 serde = { workspace = true }
 serde_molecule = { workspace = true }
+
+[dev-dependencies]
+# Executor DraftCell uses an older Molecule version than the simulator.
+executor-types = { package = "ckb-types", version = "0.119" }

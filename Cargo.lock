@@ -3014,6 +3014,7 @@ dependencies = [
  "cid-process-executor",
  "cid-protocol",
  "ckb-cinnabar-calculator",
+ "ckb-types 0.119.0",
  "serde",
  "serde_molecule",
  "simple-orderbook-policy",

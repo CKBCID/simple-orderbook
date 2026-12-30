@@ -53,8 +53,8 @@ build. Keep secrets out of these values.
 |---|---|
 | `VITE_ORDERBOOK_SOURCE` | `mock` (default) or `testnet`. The URL overrides this setting. |
 | `VITE_CKB_RPC_URL` | Defaults to `https://testnet.ckb.dev/rpc`. Use a trusted browser-accessible CKB testnet node with the indexer enabled. |
-| `VITE_PROCESS_CODE_TX_HASH` | Transaction containing the Process code Cell. |
-| `VITE_PROCESS_CODE_INDEX` | Output index of that code Cell (default 0). |
+| `VITE_PROCESS_CODE_TX_HASH` | Optional override for the Process code Cell out point. Leave empty to resolve the live code Cell by TYPE_ID. |
+| `VITE_PROCESS_CODE_INDEX` | Output index of that code Cell (default 0). Used only with `VITE_PROCESS_CODE_TX_HASH`. |
 | `VITE_PROCESS_CODE_TYPE_HASH` | TYPE_ID script hash of that code Cell. |
 | `VITE_CID_CODE_HASH` | CID lock code hash used by the State's Process lock args (`hash_type=type`). |
 | `VITE_PROCESS_TYPE_HASH` | Optional State Cell TYPE_ID **script hash** returned by state creation. Pin this when there are several instances. |
@@ -64,9 +64,14 @@ build. Keep secrets out of these values.
 ### Four testnet markets
 
 The [app](src/adapters/testnet.ts) checks the testnet network and the
-live Process code Cell, then searches by Process lock prefix. The public
-deployment has two State Cells under the same CID and Process code identities.
-The built-in testnet settings select the four-market instance.
+live Process code Cell, then searches by Process lock prefix. Unless
+`VITE_PROCESS_CODE_TX_HASH` is set, the live code Cell is resolved by its
+TYPE_ID so a migration that spends the previous out point still verifies.
+The default lookup uses the known TYPE_ID args. Custom code hashes require a
+paginated scan of TYPE_ID metadata and may be slower. Both paths require
+exactly one matching live outpoint. The status link uses that outpoint.
+The public deployment has two State Cells under the same CID and Process code
+identities. The built-in testnet settings select the four-market instance.
 
 | Cell | Transaction at output 0 | TYPE_ID script hash |
 |---|---|---|

@@ -27,6 +27,7 @@ use ckb_cinnabar_calculator::{
     skeleton::TransactionSkeleton,
     CalculatorError, TransactionCalculator,
 };
+use executor_types::prelude::Entity as ExecutorEntity;
 use simple_orderbook_policy::{
     decode_state, encode_state, fee_from_tx_molecule_len, occupied_capacity_shannons,
     parse_xudt_amount, OrderbookState, PayloadV0, ProcessLockArgs, TargetAsset, TradingPair,
@@ -56,15 +57,14 @@ fn assemble(scenario: &Scenario, feed: &[IntentionCell]) -> Option<AssembledTx> 
         "feed exceeds Process max_intentions"
     );
     let mut context = executor.new_context().expect("Process.new_context");
+    let host = scenario.mock_host();
     for chunk in feed.chunks(plan.handle_size as usize) {
         let encoded = encode_intention_list(chunk).expect("encode intention list");
         context = executor
-            .handle_argv(&context, &encoded)
+            .handle_argv_with_host(&context, &encoded, host.clone())
             .expect("Process.handle");
     }
-    executor
-        .assemble(&context, scenario.mock_host())
-        .expect("Process.assemble")
+    executor.assemble(&context, host).expect("Process.assemble")
 }
 
 /// Rebuild a skeleton from the assembled transaction, resolving every input
@@ -978,10 +978,13 @@ fn assemble_with_unmatched_xudt_order_still_verifies_when_state_fits_one_fee_cel
     let exec = cid_process_executor::ProcessExecutor::new(scenario.guest.clone());
     let ctx = exec.new_context().expect("new_context");
     let ctx = exec
-        .handle(&cid_intention_filter::HandleRequest {
-            context: ctx,
-            intentions: feed,
-        })
+        .handle_with_host(
+            &cid_intention_filter::HandleRequest {
+                context: ctx,
+                intentions: feed,
+            },
+            host.clone(),
+        )
         .expect("handle");
     let assembled = exec
         .assemble(&ctx, host)
@@ -1129,10 +1132,36 @@ fn assemble_with_host(
     executor.assemble(&context, host).expect("Process.assemble")
 }
 
-#[derive(serde::Deserialize)]
+fn decode_handle_result(stdout: &[u8]) -> (Vec<u8>, u8) {
+    assert!(stdout.len() >= 12, "HandleResult table");
+    let full = u32::from_le_bytes(stdout[0..4].try_into().unwrap()) as usize;
+    assert_eq!(full, stdout.len());
+    let off0 = u32::from_le_bytes(stdout[4..8].try_into().unwrap()) as usize;
+    let off1 = u32::from_le_bytes(stdout[8..12].try_into().unwrap()) as usize;
+    let field0 = &stdout[off0..off1];
+    let len = u32::from_le_bytes(field0[0..4].try_into().unwrap()) as usize;
+    assert_eq!(field0.len(), 4 + len);
+    (field0[4..].to_vec(), stdout[off1])
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Scan {
+    process: [u8; 32],
+    count: u32,
+    digest: [u8; 32],
+    orders: Vec<u8>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct HandleContext {
     #[serde(with = "serde_molecule::dynvec_serde")]
-    selected: Vec<IntentionCell>,
+    scans: Vec<Scan>,
+}
+
+fn decode_handle_stdout(stdout: &[u8]) -> HandleContext {
+    let (context, assemble) = decode_handle_result(stdout);
+    assert_eq!(assemble, 0, "Orderbook keeps scanning until the feed ends");
+    serde_molecule::from_slice(&context, false).expect("decode handle context")
 }
 
 /// Run `Process.handle` only and return the selected out points.
@@ -1171,9 +1200,12 @@ fn handle_selected_with_cycles(
     if context.is_empty() {
         return Vec::new();
     }
-    let ctx: HandleContext =
-        serde_molecule::from_slice(&context, false).expect("decode handle context");
-    ctx.selected.into_iter().map(|c| c.out_point).collect()
+    let ctx = decode_handle_stdout(&context);
+    ctx.scans
+        .iter()
+        .flat_map(|s| s.orders.as_chunks::<76>().0)
+        .map(|r| r[..36].to_vec())
+        .collect()
 }
 
 fn assemble_with_host_cycles(
@@ -2054,11 +2086,16 @@ fn two_live_residuals_with_large_parent_creating_txs_settle() {
     );
     let selected = handle_selected(&scenario, &feed, host3.clone());
     assert!(selected_contains(&selected, &residual1));
-    assert!(selected_contains(&selected, &residual2));
-    let assembled =
-        assemble_with_host(&scenario, &feed, host3).expect("both large-history residuals settle");
+    assert!(
+        selected_contains(&selected, &residual2),
+        "keep the alternative until Assemble checks fillability"
+    );
+    assert!(selected_contains(&selected, &bid3));
+    let assembled = assemble_with_host(&scenario, &feed, host3)
+        .expect("the better large-history residual still settles");
     assert!(spent(&assembled, &residual1));
-    assert!(spent(&assembled, &residual2));
+    assert!(!spent(&assembled, &residual2));
+    assert!(spent(&assembled, &bid3));
 }
 
 #[test]
@@ -2200,11 +2237,16 @@ fn two_live_residuals_with_large_outputs_data_histories_settle() {
         Some(LARGE_HISTORY_SSRI_CYCLES),
     );
     assert!(selected_contains(&selected, &residual1));
-    assert!(selected_contains(&selected, &residual2));
+    assert!(
+        selected_contains(&selected, &residual2),
+        "keep the alternative until Assemble checks fillability"
+    );
+    assert!(selected_contains(&selected, &bid3));
     let assembled = assemble_with_host_cycles(&scenario, &feed, host3, LARGE_HISTORY_SSRI_CYCLES)
-        .expect("both outputs_data-large residuals settle");
+        .expect("the better outputs_data-large residual still settles");
     assert!(spent(&assembled, &residual1));
-    assert!(spent(&assembled, &residual2));
+    assert!(!spent(&assembled, &residual2));
+    assert!(spent(&assembled, &bid3));
 }
 
 fn residual_from_parent(
@@ -3052,4 +3094,271 @@ fn partial_fill_preserves_priority_and_verifies_payment_locks() {
     let err = verify(&rpc, tx).expect_err("redirected CKB must fail verification");
     assert_eq!(exit(err), ERROR_BENEFICIARY_AMOUNT_MISMATCH);
     println!("[e2e] redirected payment rejected with exit {ERROR_BENEFICIARY_AMOUNT_MISMATCH}");
+}
+
+#[test]
+fn handle_matches_a_later_cross_after_many_resting_orders() {
+    let scenario = Scenario::build();
+    let mut resting = Vec::new();
+    for i in 0..5u8 {
+        let height = crate::fixture::BID_HEIGHT + u64::from(i);
+        let mut bid = ask_variant(&scenario.bid, [0u8; 32], 0xC0 + i, 0, 0, height);
+        let creating = cell_creating_tx(&bid.cell.output, &bid.cell.data, 0x70 + i);
+        bid = rebind_intention(&bid, tx_hash32(&creating), height);
+        resting.push(bid);
+    }
+    let mut feed: Vec<_> = resting.iter().map(|bid| bid.wire()).collect();
+    feed.push(scenario.ask.wire());
+    assert!(
+        feed.len() > 4,
+        "the later ask must sit past the old four-Intention handle cap"
+    );
+
+    let host = scenario.mock_host();
+    for bid in &resting {
+        host.insert_cell_bytes(
+            bid.out_point.as_slice(),
+            bid.cell.output.as_slice(),
+            bid.cell.data.clone(),
+        )
+        .expect("insert resting bid");
+    }
+
+    let selected = handle_selected(&scenario, &feed, host.clone());
+    assert!(
+        selected_contains(&selected, &resting[0]),
+        "handle must keep the earliest resting bid"
+    );
+    assert!(
+        selected_contains(&selected, &scenario.ask),
+        "handle must still see the later crossing ask"
+    );
+
+    let assembled = assemble_with_host(&scenario, &feed, host)
+        .expect("a later crossing ask must still match an earlier resting bid");
+    assert!(spent(&assembled, &resting[0]));
+    assert!(spent(&assembled, &scenario.ask));
+}
+
+#[test]
+fn calculator_hostless_handle_assembles_first_orders() {
+    use cid_process_executor::DraftCell;
+    let scenario = Scenario::build();
+    let executor = ProcessExecutor::new(scenario.guest.clone());
+    let state = DraftCell {
+        out_point: executor_types::packed::OutPoint::from_slice(
+            scenario.state_out_point.as_slice(),
+        )
+        .unwrap(),
+        output: executor_types::packed::CellOutput::from_slice(
+            scenario.state_cell.output.as_slice(),
+        )
+        .unwrap(),
+        data: scenario.state_cell.data.clone(),
+        confirmation_block_number: 0,
+    };
+    let feed = [&scenario.ask, &scenario.bid].map(|i| DraftCell {
+        out_point: executor_types::packed::OutPoint::from_slice(i.out_point.as_slice()).unwrap(),
+        output: executor_types::packed::CellOutput::from_slice(i.cell.output.as_slice()).unwrap(),
+        data: i.cell.data.clone(),
+        confirmation_block_number: i.confirmation_block_number,
+    });
+    let tx = executor.assemble_from_cells(&[state], &feed).unwrap();
+    assert_eq!(
+        tx.as_molecule_bytes(),
+        assemble(&scenario, &scenario.feed())
+            .unwrap()
+            .as_molecule_bytes()
+    );
+    let mut skeleton = skeleton_from(&scenario, &tx);
+    let rpc = scenario.seed_rpc();
+    attach_deps(&scenario, &rpc, &mut skeleton);
+    top_up_state_fee(&mut skeleton);
+    verify(&rpc, skeleton).unwrap();
+}
+
+fn change_args(
+    order: &mut crate::fixture::Intention,
+    update: impl FnOnce(&mut CidArgs, &mut PayloadV0),
+) {
+    let mut cid = CidArgs::decode(&order.lock_args).unwrap();
+    let mut payload = simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data).unwrap();
+    update(&mut cid, &mut payload);
+    cid.entry.payload.data = encode_payload_v0(&payload).unwrap();
+    order.lock_args = cid.encode().unwrap();
+    let lock = order
+        .cell
+        .output
+        .lock()
+        .as_builder()
+        .args(order.lock_args.clone().pack())
+        .build();
+    order.cell.output = order.cell.output.clone().as_builder().lock(lock).build();
+}
+
+#[test]
+fn missing_first_state_does_not_mask_valid_route() {
+    let scenario = Scenario::build();
+    let mut wrong = ask_variant(&scenario.ask, [0xdd; 32], 0xdd, 0, 0, 900);
+    change_args(&mut wrong, |cid, _| cid.process_type_hash = [0xff; 32]);
+    let host = host_with_txs(&scenario, &[&wrong], &[]);
+    let tx = assemble_with_host(
+        &scenario,
+        &[wrong.wire(), scenario.bid.wire(), scenario.ask.wire()],
+        host,
+    )
+    .unwrap();
+    assert!(spent(&tx, &scenario.ask) && spent(&tx, &scenario.bid));
+    assert!(!spent(&tx, &wrong));
+}
+
+#[test]
+fn strict_asks_across_chunks_do_not_hide_fillable_same_price_ask() {
+    let scenario = Scenario::build();
+    let strict: Vec<_> = (0..5)
+        .map(|i| {
+            let mut ask = ask_variant(
+                &scenario.ask,
+                [0x80 + i; 32],
+                0x80 + i,
+                0,
+                0,
+                900 + i as u64,
+            );
+            change_args(&mut ask, |_, p| p.slippage_bps = 0);
+            ask
+        })
+        .collect();
+    let host = host_with_txs(&scenario, &strict.iter().collect::<Vec<_>>(), &[]);
+    let mut feed: Vec<_> = strict.iter().map(|a| a.wire()).collect();
+    feed.push(scenario.bid.wire());
+    assert!(assemble_with_host(&scenario, &feed, host.clone()).is_none());
+    feed.push(scenario.ask.wire());
+    let tx = assemble_with_host(&scenario, &feed, host).unwrap();
+    assert!(spent(&tx, &scenario.ask) && spent(&tx, &scenario.bid));
+    assert_eq!(tx.inputs.len(), 3);
+}
+
+#[test]
+fn better_dust_bid_does_not_hide_larger_fillable_bid() {
+    let scenario = Scenario::build();
+    let mut dust = ask_variant(&scenario.bid, [0xfa; 32], 0xfa, 0, 0, 900);
+    change_args(&mut dust, |_, p| p.price += 1);
+    dust.cell.data = encode_xudt_amount(1);
+    let host = host_with_txs(&scenario, &[&dust], &[]);
+    let mut feed = vec![dust.wire(), scenario.ask.wire()];
+    assert!(assemble_with_host(&scenario, &feed, host.clone()).is_none());
+    feed.push(scenario.bid.wire());
+    let tx = assemble_with_host(&scenario, &feed, host).unwrap();
+    assert!(spent(&tx, &scenario.ask) && spent(&tx, &scenario.bid));
+    assert!(!spent(&tx, &dust));
+}
+
+#[test]
+fn three_crossing_markets_rotate_with_state_outpoint() {
+    let mut scenario = testnet_scenario(TESTNET_TOKENS[0].0).with_state_headroom(1000 * CKB);
+    let mut orders = Vec::new();
+    for (i, (args, _)) in TESTNET_TOKENS[..3].iter().enumerate() {
+        let market = testnet_scenario(args);
+        let tag = 0x10 + 2 * i as u8;
+        orders.push(ask_variant(&market.ask, [tag; 32], tag, 0, 0, 1000));
+        orders.push(ask_variant(&market.bid, [tag + 1; 32], tag + 1, 0, 0, 1001));
+    }
+    let feed: Vec<_> = orders.iter().map(|o| o.wire()).collect();
+    let mut visited = [false; 3];
+    for round in 0..3 {
+        let mut hash = [0; 32];
+        hash[0] = round;
+        scenario.state_out_point = PackedOutPoint::new_builder().tx_hash(hash.pack()).build();
+        let host = host_with_txs(&scenario, &orders.iter().collect::<Vec<_>>(), &[]);
+        let tx = assemble_with_host(&scenario, &feed, host).unwrap();
+        assert_eq!(tx.inputs.len(), 5);
+        for (i, pair) in orders.chunks(2).enumerate() {
+            assert_eq!(spent(&tx, &pair[0]), spent(&tx, &pair[1]));
+            visited[i] |= spent(&tx, &pair[0]);
+        }
+    }
+    assert_eq!(visited, [true; 3]);
+}
+
+#[test]
+fn bounded_context_replays_full_indexer_feed_and_detects_changes() {
+    let scenario = Scenario::build();
+    let mut orders = vec![scenario.ask.clone()];
+    for i in 0..65u8 {
+        orders.push(ask_variant(
+            &scenario.bid,
+            [0x40 + i; 32],
+            0x40 + i,
+            0,
+            0,
+            1001 + i as u64,
+        ));
+    }
+    orders.sort_by_key(|o| o.lock_args.clone());
+    let host = MockHost::new();
+    host.insert_cell_bytes(
+        scenario.state_out_point.as_slice(),
+        scenario.state_cell.output.as_slice(),
+        scenario.state_cell.data.clone(),
+    )
+    .unwrap();
+    for o in &orders {
+        let mut cell = cid_process_executor::HostCell::new(
+            executor_types::packed::CellOutput::from_slice(o.cell.output.as_slice()).unwrap(),
+            o.cell.data.clone(),
+        );
+        cell.block_number = Some(o.confirmation_block_number);
+        host.insert_cell_ex(
+            executor_types::packed::OutPoint::from_slice(o.out_point.as_slice()).unwrap(),
+            cell,
+        );
+    }
+    let feed: Vec<_> = orders.iter().map(|o| o.wire()).collect();
+    let context = handle_with_host_result(&scenario, &feed, host.clone()).unwrap();
+    let executor = ProcessExecutor::new(scenario.guest.clone());
+    let expected = executor.assemble(&context, host.clone()).unwrap().unwrap();
+    assert!(spent(&expected, &scenario.ask));
+    // Exercise the overflow path at a size that fits the offline VM cycle
+    // budget. Evict the optional cache, preserving the actual feed digest.
+    let mut ctx = decode_handle_stdout(&context);
+    assert_eq!(ctx.scans[0].count, 66);
+    ctx.scans[0].orders.clear();
+    let context = serde_molecule::to_vec(&ctx, false).unwrap();
+    let tx = executor.assemble(&context, host.clone()).unwrap().unwrap();
+    assert_eq!(tx.as_molecule_bytes(), expected.as_molecule_bytes());
+    host.insert_cell_bytes(
+        scenario.bid.out_point.as_slice(),
+        scenario.bid.cell.output.as_slice(),
+        scenario.bid.cell.data.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        executor.assemble(&context, host),
+        Err(ExecutorError::Incompatible(36))
+    ));
+}
+
+#[test]
+fn handle_continues_at_the_reference_cache_limit() {
+    let scenario = Scenario::build();
+    let executor = ProcessExecutor::new(scenario.guest.clone());
+    // Seed a full cache directly to exercise the largest normal Handle argv
+    // without replaying 64 calls just to populate it.
+    let mut scan = decode_handle_stdout(
+        &handle_with_host_result(&scenario, &scenario.feed(), scenario.mock_host()).unwrap(),
+    );
+    scan.scans[0].orders = scan.scans[0].orders.repeat(128);
+    scan.scans[0].count = 256;
+    let raw = serde_molecule::to_vec(&scan, false).unwrap();
+    let stdout = executor
+        .handle(&cid_intention_filter::HandleRequest {
+            context: raw.clone(),
+            intentions: scenario.feed(),
+        })
+        .unwrap();
+    let after = decode_handle_stdout(&stdout);
+    assert_eq!(decode_handle_result(&stdout).0.len(), raw.len());
+    assert_eq!(after.scans[0].count, 258);
+    assert_ne!(after.scans[0].digest, scan.scans[0].digest);
 }

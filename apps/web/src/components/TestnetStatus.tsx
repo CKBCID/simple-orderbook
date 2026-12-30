@@ -1,4 +1,4 @@
-import { deployment, TestnetSetupError } from '../adapters/testnet'
+import { TestnetSetupError } from '../adapters/testnet'
 import { transactionUrl } from '../domain/explorer'
 import { decimals, formatUnits } from '../domain/quote'
 import { useLanguage, type Language } from '../i18n'
@@ -8,6 +8,7 @@ import { GardenScene } from './GardenScene'
 
 interface Props {
   deploymentTxHash?: string
+  deploymentIndex?: number
   error: unknown
   stage?: Stage
   refresh: () => void
@@ -19,7 +20,8 @@ export function TestnetStatus({
   stage,
   refresh,
   setLanguage,
-  deploymentTxHash = deployment.txHash,
+  deploymentTxHash,
+  deploymentIndex,
 }: Props) {
   const { t, en } = useLanguage()
   const setup = error instanceof TestnetSetupError ? error : undefined
@@ -135,9 +137,11 @@ export function TestnetStatus({
               {t('查看状态单元', 'View State Cell')} #{state.outPoint.index} ↗
             </a>
           )}
-          <a href={transactionUrl('testnet', deploymentTxHash)} target="_blank" rel="noreferrer">
-            {t('查看合约部署交易', 'View deployment transaction')} ↗
-          </a>
+          {deploymentTxHash && (
+            <a href={transactionUrl('testnet', deploymentTxHash)} target="_blank" rel="noreferrer">
+              {t('查看合约部署交易', 'View deployment transaction')} #{deploymentIndex} ↗
+            </a>
+          )}
         </div>
         <div className="between">
           <a href="?source=mock">{t('切换到演示', 'Open demo')}</a>
