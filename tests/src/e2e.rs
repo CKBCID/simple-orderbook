@@ -56,14 +56,15 @@ fn assemble(scenario: &Scenario, feed: &[IntentionCell]) -> Option<AssembledTx> 
         "feed exceeds Process max_intentions"
     );
     let mut context = executor.new_context().expect("Process.new_context");
+    let host = scenario.mock_host();
     for chunk in feed.chunks(plan.handle_size as usize) {
         let encoded = encode_intention_list(chunk).expect("encode intention list");
         context = executor
-            .handle_argv(&context, &encoded)
+            .handle_argv_with_host(&context, &encoded, host.clone())
             .expect("Process.handle");
     }
     executor
-        .assemble(&context, scenario.mock_host())
+        .assemble(&context, host)
         .expect("Process.assemble")
 }
 
@@ -978,10 +979,13 @@ fn assemble_with_unmatched_xudt_order_still_verifies_when_state_fits_one_fee_cel
     let exec = cid_process_executor::ProcessExecutor::new(scenario.guest.clone());
     let ctx = exec.new_context().expect("new_context");
     let ctx = exec
-        .handle(&cid_intention_filter::HandleRequest {
-            context: ctx,
-            intentions: feed,
-        })
+        .handle_with_host(
+            &cid_intention_filter::HandleRequest {
+                context: ctx,
+                intentions: feed,
+            },
+            host.clone(),
+        )
         .expect("handle");
     let assembled = exec
         .assemble(&ctx, host)
@@ -1129,10 +1133,45 @@ fn assemble_with_host(
     executor.assemble(&context, host).expect("Process.assemble")
 }
 
+fn decode_handle_result(stdout: &[u8]) -> (Vec<u8>, u8) {
+    assert!(stdout.len() >= 12, "HandleResult table");
+    let full = u32::from_le_bytes(stdout[0..4].try_into().unwrap()) as usize;
+    assert_eq!(full, stdout.len());
+    let off0 = u32::from_le_bytes(stdout[4..8].try_into().unwrap()) as usize;
+    let off1 = u32::from_le_bytes(stdout[8..12].try_into().unwrap()) as usize;
+    let field0 = &stdout[off0..off1];
+    let len = u32::from_le_bytes(field0[0..4].try_into().unwrap()) as usize;
+    assert_eq!(field0.len(), 4 + len);
+    (field0[4..].to_vec(), stdout[off1])
+}
+
+#[derive(serde::Deserialize)]
+struct KeptIntention {
+    feed_seq: u32,
+    cell: IntentionCell,
+}
+
+#[derive(serde::Deserialize)]
+struct MarketBook {
+    base: [u8; 32],
+    quote: [u8; 32],
+    #[serde(with = "serde_molecule::dynvec_serde")]
+    bid: Vec<KeptIntention>,
+    #[serde(with = "serde_molecule::dynvec_serde")]
+    ask: Vec<KeptIntention>,
+}
+
 #[derive(serde::Deserialize)]
 struct HandleContext {
+    next_feed_seq: u32,
     #[serde(with = "serde_molecule::dynvec_serde")]
-    selected: Vec<IntentionCell>,
+    books: Vec<MarketBook>,
+}
+
+fn decode_handle_stdout(stdout: &[u8]) -> HandleContext {
+    let (context, assemble) = decode_handle_result(stdout);
+    assert_eq!(assemble, 0, "Orderbook keeps scanning until the feed ends");
+    serde_molecule::from_slice(&context, false).expect("decode handle context")
 }
 
 /// Run `Process.handle` only and return the selected out points.
@@ -1171,9 +1210,21 @@ fn handle_selected_with_cycles(
     if context.is_empty() {
         return Vec::new();
     }
-    let ctx: HandleContext =
-        serde_molecule::from_slice(&context, false).expect("decode handle context");
-    ctx.selected.into_iter().map(|c| c.out_point).collect()
+    let ctx = decode_handle_stdout(&context);
+    let _ = (ctx.next_feed_seq,);
+    let mut selected = Vec::new();
+    for book in ctx.books {
+        let _ = (book.base, book.quote);
+        if let Some(bid) = book.bid.first() {
+            let _ = bid.feed_seq;
+            selected.push(bid.cell.out_point.clone());
+        }
+        if let Some(ask) = book.ask.first() {
+            let _ = ask.feed_seq;
+            selected.push(ask.cell.out_point.clone());
+        }
+    }
+    selected
 }
 
 fn assemble_with_host_cycles(
@@ -2054,11 +2105,16 @@ fn two_live_residuals_with_large_parent_creating_txs_settle() {
     );
     let selected = handle_selected(&scenario, &feed, host3.clone());
     assert!(selected_contains(&selected, &residual1));
-    assert!(selected_contains(&selected, &residual2));
-    let assembled =
-        assemble_with_host(&scenario, &feed, host3).expect("both large-history residuals settle");
+    assert!(
+        !selected_contains(&selected, &residual2),
+        "bounded context keeps the better residual ask"
+    );
+    assert!(selected_contains(&selected, &bid3));
+    let assembled = assemble_with_host(&scenario, &feed, host3)
+        .expect("the better large-history residual still settles");
     assert!(spent(&assembled, &residual1));
-    assert!(spent(&assembled, &residual2));
+    assert!(!spent(&assembled, &residual2));
+    assert!(spent(&assembled, &bid3));
 }
 
 #[test]
@@ -2200,11 +2256,16 @@ fn two_live_residuals_with_large_outputs_data_histories_settle() {
         Some(LARGE_HISTORY_SSRI_CYCLES),
     );
     assert!(selected_contains(&selected, &residual1));
-    assert!(selected_contains(&selected, &residual2));
+    assert!(
+        !selected_contains(&selected, &residual2),
+        "bounded context keeps the better residual ask"
+    );
+    assert!(selected_contains(&selected, &bid3));
     let assembled = assemble_with_host_cycles(&scenario, &feed, host3, LARGE_HISTORY_SSRI_CYCLES)
-        .expect("both outputs_data-large residuals settle");
+        .expect("the better outputs_data-large residual still settles");
     assert!(spent(&assembled, &residual1));
-    assert!(spent(&assembled, &residual2));
+    assert!(!spent(&assembled, &residual2));
+    assert!(spent(&assembled, &bid3));
 }
 
 fn residual_from_parent(
@@ -3052,4 +3113,48 @@ fn partial_fill_preserves_priority_and_verifies_payment_locks() {
     let err = verify(&rpc, tx).expect_err("redirected CKB must fail verification");
     assert_eq!(exit(err), ERROR_BENEFICIARY_AMOUNT_MISMATCH);
     println!("[e2e] redirected payment rejected with exit {ERROR_BENEFICIARY_AMOUNT_MISMATCH}");
+}
+
+#[test]
+fn handle_matches_a_later_cross_after_many_resting_orders() {
+    let scenario = Scenario::build();
+    let mut resting = Vec::new();
+    for i in 0..5u8 {
+        let height = crate::fixture::BID_HEIGHT + u64::from(i);
+        let mut bid = ask_variant(&scenario.bid, [0u8; 32], 0xC0 + i, 0, 0, height);
+        let creating = cell_creating_tx(&bid.cell.output, &bid.cell.data, 0x70 + i);
+        bid = rebind_intention(&bid, tx_hash32(&creating), height);
+        resting.push(bid);
+    }
+    let mut feed: Vec<_> = resting.iter().map(|bid| bid.wire()).collect();
+    feed.push(scenario.ask.wire());
+    assert!(
+        feed.len() > 4,
+        "the later ask must sit past the old four-Intention handle cap"
+    );
+
+    let host = scenario.mock_host();
+    for bid in &resting {
+        host.insert_cell_bytes(
+            bid.out_point.as_slice(),
+            bid.cell.output.as_slice(),
+            bid.cell.data.clone(),
+        )
+        .expect("insert resting bid");
+    }
+
+    let selected = handle_selected(&scenario, &feed, host.clone());
+    assert!(
+        selected_contains(&selected, &resting[0]),
+        "handle must keep the earliest resting bid"
+    );
+    assert!(
+        selected_contains(&selected, &scenario.ask),
+        "handle must still see the later crossing ask"
+    );
+
+    let assembled = assemble_with_host(&scenario, &feed, host)
+        .expect("a later crossing ask must still match an earlier resting bid");
+    assert!(spent(&assembled, &resting[0]));
+    assert!(spent(&assembled, &scenario.ask));
 }

@@ -150,7 +150,30 @@ async function fixture(pay: OrderRequest['pay'], token = quote) {
               ? { number: ccc.numToHex(chain.tip), hash: hash('ee') }
               : {
                 objects:
-                  script.code_hash === deployment.codeHash
+                  params?.[0]?.script_type === 'type'
+                    ? [
+                        {
+                          block_number: '0x1',
+                          out_point: {
+                            tx_hash:
+                              '0x87272eeae98e3d8b6d5ffcb505c82db7cfd82b6785fd7ba9ba637615052a2bfb',
+                            index: '0x0',
+                          },
+                          output: {
+                            lock: {
+                              code_hash: hash('00'),
+                              hash_type: 'type',
+                              args: '0x',
+                            },
+                            capacity: '0x174876e800',
+                            type: typeId(
+                              '0xfc489482f0bdcbc0837dddaccf8d4380faf2504de839af3019e3fe1202efd4c5',
+                            ),
+                          },
+                          output_data: '0x',
+                        },
+                      ]
+                    : script.code_hash === deployment.codeHash
                     ? [state]
                     : script.code_hash === cidCodeHash
                       ? orders
@@ -267,8 +290,9 @@ it('loads only balances on connection and removes all wallet decorations locally
   expect(
     calls.mock.calls
       .map(([, init]) => JSON.parse(String(init?.body)))
-      .some((r) => r.method === 'get_cells' && r.params[0].script_search_mode === 'exact'),
-  ).toBe(false)
+      .filter((r) => r.method === 'get_cells' && r.params[0].script_search_mode === 'exact')
+      .every((r) => r.params[0].script_type === 'type'),
+  ).toBe(true)
   await owner.dispose()
 })
 

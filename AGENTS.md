@@ -90,9 +90,9 @@ the sequencer can pass stdout through unchanged.
 
 - **stdin:** empty
 - **stdout:** initial round **context** as raw bytes (Process-internal serde)
-- **Default:** empty `RoundContext` (no selected Intentions).
+- **Default:** empty `RoundContext` (no kept bid/ask).
 - Does **not** use host queries (executor MockHost). Live Process state is
-  resolved later in `assemble`.
+  resolved in `handle` (to classify bid/ask) and again in `assemble`.
 
 ### `Process.batch`
 
@@ -101,7 +101,8 @@ the sequencer can pass stdout through unchanged.
   - `max_intentions: u32` — max Intentions this round
   - `order: Order` — `Asc` (0) / `Desc` (1), matching CKB indexer order
   - `handle_size: u32` — Intentions per `handle` call
-- **Scaffold default:** `max_intentions = 4`, `order = Asc`, `handle_size = 4`
+- **Default:** `max_intentions = u32::MAX` (scan the full tick), `order = Asc`,
+  `handle_size = 4` (per-call chunk size only)
 
 ### `Process.handle`
 
@@ -109,9 +110,16 @@ the sequencer can pass stdout through unchanged.
   `IntentionList` (hex) — a single-field table wrapping a dynvec of
   `IntentionCell`. Parameters are hex-encoded because Molecule bytes contain
   `0x00`. Missing argv slots return `ReadFailed`.
-- **stdout:** updated context as raw bytes
+- **stdout:** serde_molecule table (`is_struct = false`)
+  `HandleResult { context: Bytes, assemble: u8 }`.
+  `assemble = 0` continues scanning; `assemble = 1` would enter Assemble
+  early. Orderbook returns `assemble = 0` unless it can prove later
+  Intentions cannot change the settlement. Seeing a crossing pair is not
+  enough: a later order can still be a better match. Default path: scan
+  all, then the backend assembles.
 - **Host:** must run with a real host (`handle_with_host` /
-  `handle_argv_with_host`). Residuals (`residual_seq > 0`) are provenance-
+  `handle_argv_with_host`). Handle loads the live Process state to classify
+  each Intention as a bid or ask. Residuals (`residual_seq > 0`) are provenance-
   checked via `get_transaction` (syscall 2377): the creating transaction must
   spend this Process's state cell, the output at `out_point.index` must equal
   the live cell, and lineage is walked back to a first order whose confirmation
@@ -136,20 +144,24 @@ the sequencer can pass stdout through unchanged.
   so the backend can retry — it is **not** treated as missing.
 - **Semantics:** Process classifies / selects Intentions and updates context.
   The sequencer is only an engine — it feeds cells and forwards context; it
-  does **not** run business classification. Selected order is the actual feed
-  order; invalid / non-orderbook Intentions are not selected and stay live.
+  does **not** run business classification. Handle streams across chunks and
+  keeps, per market, the best bid and best ask (price-time, then feed order).
+  Context size stays bounded by the State pair list. Invalid / non-orderbook
+  Intentions are not kept and stay live.
 - Each `IntentionCell` is `{ out_point, output, data, confirmation_block_number }`
   (packed molecule OutPoint / CellOutput, cell data, and the block height that
   confirmed the cell). The confirmation height is the first-order time when the
   payload's `order_time` is 0, so the sequencer must feed it from indexer
   metadata — never a hardcoded zero.
-- Two Intentions with the same lock but different out points are both kept;
-  only the settlement limits one spend per lock.
+- Assemble spends at most four Intentions. When several markets have a kept
+  bid and ask, it prefers crossing pairs.
 
 ### `Process.assemble`
 
 - **argv:** `argv[1]` = final context bytes (hex). A missing argv slot returns
-  `ReadFailed`.
+  `ReadFailed`. Accepts a raw `RoundContext` or a `HandleResult` whose
+  `context` field holds that table, so a backend that forwards handle stdout
+  unchanged still assembles.
 - **stdout:** empty = **none** (skip this round); otherwise complete molecule
   `Transaction` (`inputs`, `outputs`, `outputs_data`, `cell_deps`,
   `header_deps`, `witnesses`)

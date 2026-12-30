@@ -29,7 +29,7 @@ use crate::state::{find_pair, OrderbookState};
 use crate::MINER_FEE_RESERVE;
 
 /// Maximum Intentions one settlement transaction may spend.
-/// Must match `batch`'s `max_intentions` and the contract's `BATCH_MAX`.
+/// Handle may scan more Intentions than this; assemble trims to this window.
 pub const SETTLE_MAX_ORDERS: usize = 4;
 
 /// xUDT amount data length (16-byte little endian).

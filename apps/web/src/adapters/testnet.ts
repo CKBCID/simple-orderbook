@@ -1,4 +1,4 @@
-import { bytesToHex, hashTypeName, parseHashType } from '@ckb-cid/intention'
+import { bytesToHex, hashTypeName, parseHashType, TYPE_ID_CODE_HASH } from '@ckb-cid/intention'
 import { bech32m } from '@scure/base'
 import {
   buildBook,
@@ -38,6 +38,7 @@ export const deployment = {
   txHash: '0x929d76973fb13252313a6fa393917b8b5487d992af4b0ac527466230757f4ddd',
   index: 0,
   codeHash: '0x2147ad4526f95e2a2a0545355c0882f99835d18b30bfb0cb2d314c1af2165943',
+  typeIdArgs: '0xfc489482f0bdcbc0837dddaccf8d4380faf2504de839af3019e3fe1202efd4c5',
   stateCreationHash: '0x3666ac9581e62687fbd5e69bfcc7baa7b46d379d1b98036a5c99b39c3bf58492',
   stateTypeHash: '0xaa550aa78a4fc20d91beccf43069edbe0cd487188996e6c9c224fc7798796c16',
 }
@@ -94,31 +95,39 @@ function deploymentFor(options: Options) {
   if (!Number.isInteger(index) || index < 0 || index > 0xffffffff)
     throw new TestnetSetupError('config')
   return {
-    txHash: hash32(options.codeTxHash || deployment.txHash),
+    txHash: options.codeTxHash ? hash32(options.codeTxHash) : undefined,
     codeHash: hash32(options.codeTypeHash || deployment.codeHash),
     index,
     cidCodeHash: hash32(options.cidCodeHash || cidCodeHash),
   }
 }
 
-async function verifyDeployment(rpc: Rpc, deployment: ReturnType<typeof deploymentFor>) {
-  const [chain, code] = await Promise.all([
-    rpc.call<{ chain: string }>('get_blockchain_info'),
-    rpc.call<{ status: string; cell?: { output: { type: Script | null } } }>(
-      'get_live_cell',
-      { tx_hash: deployment.txHash, index: '0x' + deployment.index.toString(16) },
-      false,
-    ),
-  ])
+function liveCodeType(type: Script | null | undefined, codeHash: string) {
+  return !!type && isTypeId(type) && scriptHash(type) === codeHash
+}
+
+async function verifyDeployment(rpc: Rpc, pinned: ReturnType<typeof deploymentFor>) {
+  const chain = await rpc.call<{ chain: string }>('get_blockchain_info')
   if (chain.chain !== 'ckb_testnet') throw new TestnetSetupError('network')
-  const type = code.cell?.output.type
-  if (
-    code.status !== 'live' ||
-    !type ||
-    !isTypeId(type) ||
-    scriptHash(type) !== deployment.codeHash
-  )
-    throw new TestnetSetupError('code')
+  if (pinned.txHash) {
+    const code = await rpc.call<{ status: string; cell?: { output: { type: Script | null } } }>(
+      'get_live_cell',
+      { tx_hash: pinned.txHash, index: '0x' + pinned.index.toString(16) },
+      false,
+    )
+    if (code.status !== 'live' || !liveCodeType(code.cell?.output.type, pinned.codeHash))
+      throw new TestnetSetupError('code')
+    return
+  }
+  if (pinned.codeHash !== deployment.codeHash) throw new TestnetSetupError('config')
+  const typeId: Script = {
+    code_hash: bytesToHex(TYPE_ID_CODE_HASH),
+    hash_type: 'type',
+    args: deployment.typeIdArgs,
+  }
+  const cells = await rpc.cells(typeId, 'exact', 'type')
+  const live = cells.find((cell) => liveCodeType(cell.output.type, pinned.codeHash))
+  if (!live) throw new TestnetSetupError('code')
 }
 
 async function discover(
@@ -258,9 +267,8 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
   // A custom endpoint can contain credentials and stays in memory only.
   const cache =
     options.processTypeHash?.toLowerCase() === deployment.stateTypeHash &&
-    (options.codeTxHash || deployment.txHash) === deployment.txHash &&
+    !options.codeTxHash &&
     (options.codeTypeHash || deployment.codeHash) === deployment.codeHash &&
-    Number(options.codeIndex || 0) === deployment.index &&
     (options.cidCodeHash || cidCodeHash) === cidCodeHash
       ? marketCache(
           url,
@@ -387,8 +395,7 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
       const orders = await readBook(rpc, market, cid, cell, intentions, watch)
       signal.throwIfAborted()
       const walletEnabled =
-        code.txHash === deployment.txHash &&
-        code.index === deployment.index &&
+        !options.codeTxHash &&
         code.codeHash === deployment.codeHash &&
         code.cidCodeHash === cidCodeHash &&
         market.processTypeHash === deployment.stateTypeHash &&

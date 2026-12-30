@@ -102,8 +102,12 @@ export function ckbRpc(url: string, signal: AbortSignal) {
     return message.result
   }
 
-  async function cells(script: Script, mode: 'prefix' | 'exact' = 'prefix') {
-    const key = { script, script_type: 'lock', script_search_mode: mode, with_data: true }
+  async function cells(
+    script: Script,
+    mode: 'prefix' | 'exact' = 'prefix',
+    scriptType: 'lock' | 'type' = 'lock',
+  ) {
+    const key = { script, script_type: scriptType, script_search_mode: mode, with_data: true }
     const rows = new Map<string, Cell>()
     const cursors = new Set<string>()
     let cursor = ''

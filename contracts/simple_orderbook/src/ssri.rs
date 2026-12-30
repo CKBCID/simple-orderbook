@@ -26,13 +26,16 @@ use ckb_std::ckb_types::packed::{
 use ckb_std::ckb_types::prelude::*;
 use serde::{Deserialize, Serialize};
 use simple_orderbook_policy::{
-    fee_from_tx_molecule_len, occupied_capacity_shannons, packed_script_args_len, plan_settlement,
-    OrderbookState, ProcessLockArgs, SettleInput, SettlementOutput, SettlementPlan, CKB_TYPE_HASH,
-    FEE_RATE_DEFAULT_PERMILLE,
+    effective_order_time, fee_from_tx_molecule_len, find_pair, occupied_capacity_shannons,
+    packed_script_args_len, plan_settlement, MatchSide, OrderbookState, ProcessLockArgs,
+    SettleInput, SettlementOutput, SettlementPlan, TradingPair, CKB_TYPE_HASH,
+    FEE_RATE_DEFAULT_PERMILLE, SETTLE_MAX_ORDERS,
 };
 
-/// Max Intentions the sequencer may feed this round.
-const MAX_INTENTIONS: u32 = 4;
+/// Scan cap for one tick. Handle streams the full live set; this is not a
+/// per-call selected-order limit. Settlement still spends at most
+/// [`SETTLE_MAX_ORDERS`] Intentions.
+const MAX_INTENTIONS: u32 = u32::MAX;
 /// Upper bound on Intentions per `Process.handle` call (grill 9.24: a maximum,
 /// not a fixed count).
 const HANDLE_SIZE: u32 = 4;
@@ -40,12 +43,104 @@ const HANDLE_SIZE: u32 = 4;
 const INITIAL_TX_LEN: u64 = 2048;
 /// Passes allowed before giving up on a self-consistent miner fee.
 const MAX_FEE_PASSES: usize = 4;
+/// `HandleResult.assemble`: keep scanning. Orderbook cannot prove later
+/// Intentions cannot improve the match, so this is the default.
+const ASSEMBLE_CONTINUE: u8 = 0;
+
+/// One Intention retained as the current best bid or ask on a market.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeptIntention {
+    pub feed_seq: u32,
+    pub cell: IntentionCell,
+}
+
+/// Best bid and best ask kept for one trading pair. Each side holds at most
+/// one Intention so context size stays bounded.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MarketBook {
+    pub base: [u8; 32],
+    pub quote: [u8; 32],
+    #[serde(with = "serde_molecule::dynvec_serde")]
+    pub bid: Vec<KeptIntention>,
+    #[serde(with = "serde_molecule::dynvec_serde")]
+    pub ask: Vec<KeptIntention>,
+}
 
 /// Process-internal round context (opaque to the sequencer; serde_molecule table).
+/// Size stays bounded by the State pair list: at most one bid and one ask per
+/// market, plus the next feed sequence.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RoundContext {
+    pub next_feed_seq: u32,
     #[serde(with = "serde_molecule::dynvec_serde")]
-    pub selected: Vec<IntentionCell>,
+    pub books: Vec<MarketBook>,
+}
+
+/// `Process.handle` stdout (serde_molecule table, `is_struct = false`).
+/// `context` is molecule `Bytes`, not a dynvec of `u8`.
+#[derive(Clone, Debug)]
+pub struct HandleResult {
+    pub context: Vec<u8>,
+    /// `0` = continue scanning; `1` = enter Assemble early.
+    pub assemble: u8,
+}
+
+fn encode_bytes_field(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + bytes.len());
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn encode_handle_result_table(result: &HandleResult) -> Vec<u8> {
+    let parts = [encode_bytes_field(&result.context), alloc::vec![result.assemble]];
+    let header_len = parts.len() + 1;
+    let mut header = alloc::vec![0u32; header_len];
+    let mut offset = (header_len * 4) as u32;
+    for i in 1..header_len {
+        header[i] = offset;
+        offset = offset.saturating_add(parts[i - 1].len() as u32);
+    }
+    header[0] = offset;
+    let mut out = Vec::with_capacity(offset as usize);
+    for item in header {
+        out.extend_from_slice(&item.to_le_bytes());
+    }
+    for part in parts {
+        out.extend_from_slice(&part);
+    }
+    out
+}
+
+fn decode_handle_result_table(bytes: &[u8]) -> Option<HandleResult> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let full = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    if full != bytes.len() {
+        return None;
+    }
+    let off0 = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let off1 = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    if off0 != 12 || off1 <= off0 || off1 >= full {
+        return None;
+    }
+    // `assemble` is a single `u8`. A `RoundContext` dynvec field is at least 4 bytes.
+    if full - off1 != 1 {
+        return None;
+    }
+    let field0 = &bytes[off0..off1];
+    if field0.len() < 4 {
+        return None;
+    }
+    let len = u32::from_le_bytes(field0[0..4].try_into().ok()?) as usize;
+    if field0.len() != 4 + len {
+        return None;
+    }
+    Some(HandleResult {
+        context: field0[4..].to_vec(),
+        assemble: bytes[off1],
+    })
 }
 
 fn encode_context(ctx: &RoundContext) -> core::result::Result<Vec<u8>, ProcessError> {
@@ -57,6 +152,50 @@ fn decode_context(bytes: &[u8]) -> core::result::Result<RoundContext, ProcessErr
         return Ok(RoundContext::default());
     }
     serde_molecule::from_slice(bytes, false).map_err(|_| ProcessError::ReadFailed)
+}
+
+fn encode_handle_result(ctx: &RoundContext) -> core::result::Result<Vec<u8>, ProcessError> {
+    let result = HandleResult {
+        context: encode_context(ctx)?,
+        assemble: ASSEMBLE_CONTINUE,
+    };
+    Ok(encode_handle_result_table(&result))
+}
+
+/// Accept `new_context` bytes, a previous `HandleResult`, or a raw
+/// `RoundContext`. The pinned executor forwards handle stdout unchanged.
+fn decode_round_context(bytes: &[u8]) -> core::result::Result<RoundContext, ProcessError> {
+    if bytes.is_empty() {
+        return Ok(RoundContext::default());
+    }
+    if let Some(result) = decode_handle_result_table(bytes) {
+        if result.assemble <= 1 {
+            if let Ok(ctx) = decode_context(&result.context) {
+                return Ok(ctx);
+            }
+        }
+    }
+    decode_context(bytes)
+}
+
+fn context_is_empty(ctx: &RoundContext) -> bool {
+    ctx.books
+        .iter()
+        .all(|book| book.bid.is_empty() && book.ask.is_empty())
+}
+
+fn kept_cells(ctx: &RoundContext) -> Vec<KeptIntention> {
+    let mut kept = Vec::new();
+    for book in &ctx.books {
+        if let Some(bid) = book.bid.first() {
+            kept.push(bid.clone());
+        }
+        if let Some(ask) = book.ask.first() {
+            kept.push(ask.clone());
+        }
+    }
+    kept.sort_by_key(|item| item.feed_seq);
+    kept
 }
 
 /// SSRI handler for `Process.init_state`.
@@ -127,37 +266,210 @@ pub fn batch_handler(
 /// Grill 9.18 / 9.19: argv[1] = context, argv[2] = Intention array (each item
 /// carries out point, output, data and confirmation height). Argv-only: missing
 /// slots return `ReadFailed` (no stdin fallback).
-/// Stdout: updated opaque context bytes.
+/// Stdout: serde_molecule `HandleResult { context, assemble }`.
+///
+/// Handle streams every fed chunk. Context keeps, per market, the best bid
+/// and best ask so a later crossing order can still meet an earlier resting
+/// order. `assemble` stays 0: a later Intention can always be a better match,
+/// so the backend scans the full set and then assembles.
 ///
 /// Residuals are provenance-checked via host `get_transaction` (lineage back
 /// to a first order). Unverified or unreadable residuals are skipped;
 /// transient host errors abort the round. Requires a real host
-/// (`handle_with_host`).
+/// (`handle_with_host`) to load Process state and residual history.
 ///
-/// Selected order = actual feed order for this round. Invalid / non-orderbook
-/// Intentions are not selected and stay live (grill 2.6 / 2.11 / 2.17). Two
-/// Intentions with the same lock but different out points are both kept
-/// (grill 8.15); only the settlement limits one spend per lock.
+/// Invalid / non-orderbook Intentions are not kept and stay live (grill 2.6 /
+/// 2.11 / 2.17).
 pub fn handle_handler(
     _src: &SsriSource,
     args: SsriArgs,
 ) -> core::result::Result<Vec<u8>, ProcessError> {
     let (context_bytes, intentions) = read_handle_args(args)?;
-    let mut ctx = decode_context(&context_bytes)?;
+    let mut ctx = decode_round_context(&context_bytes)?;
     let mut cache = TxCache::default();
+    let mut loaded: Option<([u8; 32], OrderbookState)> = None;
     for cell in &intentions {
-        if (ctx.selected.len() as u32) >= MAX_INTENTIONS {
-            break;
-        }
+        let feed_seq = ctx.next_feed_seq;
+        ctx.next_feed_seq = ctx.next_feed_seq.saturating_add(1);
         if !is_selectable(cell) {
             continue; // stays live
         }
         if !residual_provenance_cell(cell, &mut cache)? {
             continue; // unverified residual: stays live, never matched
         }
-        ctx.selected.push(cell.clone());
+        let Some((process_type_hash, current_asset, payload)) = intention_market_fields(cell)
+        else {
+            continue;
+        };
+        if loaded.is_none() {
+            let (_, process_cell) = find_process_state(process_type_hash)?;
+            let state = simple_orderbook_policy::decode_state(&process_cell.data)
+                .map_err(|_| ProcessError::ReadFailed)?;
+            loaded = Some((process_type_hash, state));
+        }
+        let Some((expected_hash, state)) = loaded.as_ref() else {
+            continue;
+        };
+        if process_type_hash != *expected_hash {
+            continue;
+        }
+        consider_intention(&mut ctx, cell, feed_seq, current_asset, &payload, state);
     }
-    encode_context(&ctx)
+    encode_handle_result(&ctx)
+}
+
+fn intention_market_fields(
+    cell: &IntentionCell,
+) -> Option<([u8; 32], [u8; 32], simple_orderbook_policy::PayloadV0)> {
+    let output = CellOutput::from_slice(&cell.output).ok()?;
+    let cid = CidArgs::decode(&output.lock().args().raw_data()).ok()?;
+    let payload = simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data).ok()?;
+    let current = match output.type_().to_opt() {
+        Some(t) => t.calc_script_hash().unpack(),
+        None => CKB_TYPE_HASH,
+    };
+    Some((cid.process_type_hash, current, payload))
+}
+
+fn consider_intention(
+    ctx: &mut RoundContext,
+    cell: &IntentionCell,
+    feed_seq: u32,
+    current_asset: [u8; 32],
+    payload: &simple_orderbook_policy::PayloadV0,
+    state: &OrderbookState,
+) {
+    let target = simple_orderbook_policy::type_hash_of_target(&payload.target);
+    let Some(pair) = find_pair(state, &current_asset, &target) else {
+        return;
+    };
+    let side = if current_asset == pair.base && target == pair.quote {
+        MatchSide::SellBase
+    } else if current_asset == pair.quote && target == pair.base {
+        MatchSide::BuyBase
+    } else {
+        return;
+    };
+    let book = market_book_mut(ctx, pair);
+    let kept = KeptIntention {
+        feed_seq,
+        cell: cell.clone(),
+    };
+    match side {
+        MatchSide::BuyBase => {
+            if book
+                .bid
+                .first()
+                .map(|current| bid_kept_better(&kept, current))
+                .unwrap_or(true)
+            {
+                book.bid.clear();
+                book.bid.push(kept);
+            }
+        }
+        MatchSide::SellBase => {
+            if book
+                .ask
+                .first()
+                .map(|current| ask_kept_better(&kept, current))
+                .unwrap_or(true)
+            {
+                book.ask.clear();
+                book.ask.push(kept);
+            }
+        }
+    }
+}
+
+fn market_book_mut<'a>(ctx: &'a mut RoundContext, pair: &TradingPair) -> &'a mut MarketBook {
+    if let Some(index) = ctx
+        .books
+        .iter()
+        .position(|book| book.base == pair.base && book.quote == pair.quote)
+    {
+        return &mut ctx.books[index];
+    }
+    ctx.books.push(MarketBook {
+        base: pair.base,
+        quote: pair.quote,
+        bid: Vec::new(),
+        ask: Vec::new(),
+    });
+    let last = ctx.books.len() - 1;
+    &mut ctx.books[last]
+}
+
+fn kept_price_time(kept: &KeptIntention) -> Option<(u128, u64)> {
+    let output = CellOutput::from_slice(&kept.cell.output).ok()?;
+    let cid = CidArgs::decode(&output.lock().args().raw_data()).ok()?;
+    let payload = simple_orderbook_policy::decode_payload_v0(&cid.entry.payload.data).ok()?;
+    Some((
+        payload.price,
+        effective_order_time(payload.order_time, kept.cell.confirmation_block_number),
+    ))
+}
+
+fn bid_kept_better(candidate: &KeptIntention, current: &KeptIntention) -> bool {
+    let Some((price, time)) = kept_price_time(candidate) else {
+        return false;
+    };
+    let Some((cur_price, cur_time)) = kept_price_time(current) else {
+        return true;
+    };
+    price > cur_price
+        || (price == cur_price && time < cur_time)
+        || (price == cur_price && time == cur_time && candidate.feed_seq < current.feed_seq)
+}
+
+fn ask_kept_better(candidate: &KeptIntention, current: &KeptIntention) -> bool {
+    let Some((price, time)) = kept_price_time(candidate) else {
+        return false;
+    };
+    let Some((cur_price, cur_time)) = kept_price_time(current) else {
+        return true;
+    };
+    price < cur_price
+        || (price == cur_price && time < cur_time)
+        || (price == cur_price && time == cur_time && candidate.feed_seq < current.feed_seq)
+}
+
+fn prices_cross(bid: &KeptIntention, ask: &KeptIntention) -> bool {
+    match (kept_price_time(bid), kept_price_time(ask)) {
+        (Some((bid_price, _)), Some((ask_price, _))) => bid_price >= ask_price,
+        _ => false,
+    }
+}
+
+/// Settlement spends at most [`SETTLE_MAX_ORDERS`] Intentions. Prefer markets
+/// whose kept bid and ask already cross, then fill remaining slots.
+fn settlement_window(ctx: &RoundContext) -> Vec<IntentionCell> {
+    let kept = kept_cells(ctx);
+    if kept.len() <= SETTLE_MAX_ORDERS {
+        return kept.into_iter().map(|item| item.cell).collect();
+    }
+    let mut chosen: Vec<KeptIntention> = Vec::new();
+    for book in &ctx.books {
+        if chosen.len() >= SETTLE_MAX_ORDERS {
+            break;
+        }
+        let (Some(bid), Some(ask)) = (book.bid.first(), book.ask.first()) else {
+            continue;
+        };
+        if !prices_cross(bid, ask) {
+            continue;
+        }
+        if chosen.len() + 2 > SETTLE_MAX_ORDERS {
+            break;
+        }
+        chosen.push(bid.clone());
+        chosen.push(ask.clone());
+    }
+    if chosen.len() < 2 {
+        chosen = kept.into_iter().take(SETTLE_MAX_ORDERS).collect();
+    } else {
+        chosen.sort_by_key(|item| item.feed_seq);
+    }
+    chosen.into_iter().map(|item| item.cell).collect()
 }
 
 /// Orderbook gate for one fed Intention. No chain queries (grill 9.14).
@@ -1066,14 +1378,16 @@ pub fn assemble_handler(
     args: SsriArgs,
 ) -> core::result::Result<Vec<u8>, ProcessError> {
     let raw = read_assemble_context(args)?;
-    let ctx = decode_context(&raw)?;
-    if ctx.selected.is_empty() {
+    let ctx = decode_round_context(&raw)?;
+    if context_is_empty(&ctx) {
         return Ok(Vec::new());
     }
+    let kept = kept_cells(&ctx);
+    let selected: Vec<IntentionCell> = kept.iter().map(|item| item.cell.clone()).collect();
 
     // One Process per round.
     let mut process_type_hash: Option<[u8; 32]> = None;
-    for cell in &ctx.selected {
+    for cell in &selected {
         let output = CellOutput::from_slice(&cell.output).map_err(|_| ProcessError::ReadFailed)?;
         let cid = CidArgs::decode(&output.lock().args().raw_data())
             .map_err(|_| ProcessError::IncompatibleBatch)?;
@@ -1094,8 +1408,9 @@ pub fn assemble_handler(
     let state = simple_orderbook_policy::decode_state(&process_cell.data)
         .map_err(|_| ProcessError::ReadFailed)?;
 
+    let window = settlement_window(&ctx);
     let live = load_live_orders(
-        &ctx.selected,
+        &window,
         &process_type_hash,
         &expected_cid,
         &process_lock_code,
