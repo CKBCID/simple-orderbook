@@ -168,18 +168,31 @@ interface RowProps {
   simulated?: boolean
   compact: boolean
   requestCancel?: (cell: OrderCell) => void
+  cancelPending?: 'pending' | 'unknown' | 'indexing'
 }
 
-function LedgerRow({ item, network, simulated, compact, requestCancel }: RowProps) {
+function LedgerRow({
+  item,
+  network,
+  simulated,
+  compact,
+  requestCancel,
+  cancelPending,
+}: RowProps) {
   const { t } = useLanguage()
   const { places } = useMarketUnits()
   const [open, setOpen] = useState(false)
   const id = useId()
   const order = 'outPoint' in item
   const pending = 'pendingStatus' in item
-  const status = pending ? item.pendingStatus : undefined
-  const hint =
-    status === 'unknown'
+  const status = pending ? item.pendingStatus : cancelPending
+  const hint = cancelPending
+    ? status === 'unknown'
+      ? t('撤单广播结果待核实，请勿重复提交。', 'Cancel broadcast unknown. Do not resubmit.')
+      : status === 'indexing'
+        ? t('撤单已上链，正在同步委托。', 'Cancel confirmed. Waiting for the indexer.')
+        : t('撤单已提交，正在等待链上确认。', 'Cancellation submitted. Waiting for confirmation.')
+    : status === 'unknown'
       ? t('广播结果待核实，请勿重复提交。', 'Broadcast status unknown. Do not resubmit.')
       : status === 'indexing'
         ? t('交易已上链，正在同步委托。', 'Confirmed. Waiting for the indexer.')
@@ -254,7 +267,7 @@ function LedgerRow({ item, network, simulated, compact, requestCancel }: RowProp
         {!compact && <td className="entry-block">{block}</td>}
         {!compact && <td className="entry-cell">{point}</td>}
         <td className="entry-action">
-          {pending ? (
+          {pending || cancelPending ? (
             <span className="pending-label" tabIndex={0} aria-describedby={id + '-hint'}>
               {status === 'unknown'
                 ? t('待核实', 'Unclear')
@@ -602,10 +615,18 @@ export function TradeHistory({
   const cancelId = (cell: OrderCell) =>
     [market.id, account?.address, outPointKey(cell.outPoint), cell.cancelRoute].join(':')
   const target = cancelKey && account?.orders.find((cell) => cancelId(cell) === cancelKey)
+  const pendingCancel = account?.pendingCancel
+  const cancelling = (cell: OrderCell) =>
+    !!pendingCancel &&
+    (outPointKey(cell.outPoint) === outPointKey(pendingCancel.outPoint) ||
+      (!!cell.originOutPoint &&
+        outPointKey(cell.originOutPoint) === outPointKey(pendingCancel.outPoint)))
   const requestCancel =
     !prepareCancel || !onCancel || stale
       ? undefined
-      : (cell: OrderCell) => setCancelKey(cancelId(cell))
+      : (cell: OrderCell) => {
+          if (!cancelling(cell)) setCancelKey(cancelId(cell))
+        }
 
   function emptyMessage() {
     if (refreshingMarket) return t('正在同步最新行情…', 'Syncing the latest market…')
@@ -711,6 +732,9 @@ export function TradeHistory({
                   simulated={simulated}
                   compact={compact}
                   requestCancel={requestCancel}
+                  cancelPending={
+                    'confirmationBlock' in item && cancelling(item) ? pendingCancel?.status : undefined
+                  }
                 />
               ))}
             </tbody>

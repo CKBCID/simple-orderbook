@@ -317,15 +317,17 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
       return read(signal, report)
     const watch = watchLock(wallet.address)
     const rpc = ckbRpc(url, AbortSignal.any([signal, AbortSignal.timeout(30000)]))
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       report?.('balance')
       const start = await rpc.call<Tip>('get_indexer_tip')
       const cells = await rpc.cells(watch, 'exact')
       report?.('verify')
       const end = await rpc.call<Tip>('get_indexer_tip')
       if (!sameTip(start, end)) continue
-      if (cells.some((c) => quantity(c.block_number) > quantity(end.block_number)))
+      if (cells.some((c) => quantity(c.block_number) > quantity(end.block_number))) {
+        if (attempt + 1 < 6) continue
         throw new Error('Cell ahead of indexed block')
+      }
       signal.throwIfAborted()
       const funds = balances(cells, watch, market)
       connectionPages.set(signal, { tip: end, cells })
@@ -370,7 +372,7 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
     resolvedCode = await verifyDeployment(rpc, code)
     // get_cells is a live index, not a snapshot. Check the hash as well as the
     // height to catch a reorg, and discard all pages before retrying.
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       report?.('market')
       const start = await rpc.call<Tip>('get_indexer_tip')
       const tip = quantity(start.block_number)
@@ -388,13 +390,18 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
       if (!(match instanceof Error)) report?.('verify')
       const end = await rpc.call<Tip>('get_indexer_tip')
       if (!sameTip(start, end)) continue
-      if (match instanceof Error) throw match
+      if (match instanceof Error) {
+        if (/indexed block/i.test(match.message) && attempt + 1 < 6) continue
+        throw match
+      }
       const { market, markets, feePermille, cid, cell } = match
       if (
         intentions.some((c) => quantity(c.block_number) > tip) ||
         walletCells.some((c) => quantity(c.block_number) > tip)
-      )
+      ) {
+        if (attempt + 1 < 6) continue
         throw new Error('Cell ahead of indexed block')
+      }
       // Parent transactions are addressed by hash. Do this slower work after
       // checking the live pages so a long lineage can span multiple blocks.
       report?.('depth')

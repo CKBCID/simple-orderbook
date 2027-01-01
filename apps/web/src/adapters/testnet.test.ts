@@ -477,6 +477,20 @@ describe('CKB testnet order book', () => {
     await expect(read()).rejects.toThrow(/cell data/i)
   })
 
+  it('retries a snapshot when a Cell is briefly ahead of the indexed tip', async () => {
+    const live = order(ask, 0)
+    const future = { ...live, block_number: '0x41' }
+    const pages = [[future]]
+    const { results, tip } = chain([state], pages)
+    let reads = 0
+    results.get_indexer_tip = () => {
+      reads += 1
+      if (reads > 2) pages[0] = [live]
+      return tip
+    }
+    expect((await read()).book.asks[0].cells).toHaveLength(1)
+  })
+
   it('propagates JSON-RPC failures, wrong response IDs and in-flight cancellation', async () => {
     vi.stubGlobal('fetch', async () =>
       Response.json({ jsonrpc: '2.0', id: 1, error: { code: -1 } }),

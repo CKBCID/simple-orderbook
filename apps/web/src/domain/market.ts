@@ -137,6 +137,7 @@ export interface Account {
   orderCapacity?: Readonly<Record<Asset, bigint>>
   orders: readonly OrderCell[]
   pendingOrder?: PendingOrder
+  pendingCancel?: { outPoint: OutPoint; status: 'pending' | 'unknown' | 'indexing' }
   ordersStatus?: 'loading' | 'ready' | 'error'
   trades: readonly Trade[]
   historyCached?: boolean
