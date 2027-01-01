@@ -29,6 +29,17 @@ const errors: Record<string, string> = {
   金额超出可计算范围: 'Amount exceeds the supported range',
 }
 
+export function useSwapSubmission(draft: Draft, place: OrderActions['onPlace']) {
+  const [submitted, setSubmitted] = useState(false)
+  // Includes edits made by picking a price in the order book.
+  useEffect(() => setSubmitted(false), [draft])
+  const onPlace: OrderActions['onPlace'] = async (order, progress) => {
+    await place(order, progress)
+    setSubmitted(true)
+  }
+  return { submitted, onPlace }
+}
+
 export function SwapForm({
   snapshot,
   draft,
@@ -48,6 +59,7 @@ export function SwapForm({
   const best = bestPrice(book, pay)
   const [previewStage, setPreviewStage] = useState<Stage>('rate')
   const [ticket, setTicket] = useState<Ticket | null>(null)
+  const { submitted, onPlace } = useSwapSubmission(draft, actions.onPlace)
   const front = useRef<HTMLFormElement>(null)
   const receipt = useRef<HTMLDivElement>(null)
   const pendingFocus = useRef<HTMLButtonElement | null>(null)
@@ -61,11 +73,13 @@ export function SwapForm({
       ? t('测试网只读模式', 'Read-only testnet')
       : unresolved
         ? t('等待交易确认', 'Awaiting transaction confirmation')
-        : actions.stale
-          ? t('请先更新行情', 'Refresh market first')
-          : !account
-            ? t('钱包未连接', 'Connect wallet first')
-            : t(error, errors[error] ?? error)
+        : submitted
+          ? t('挂单已提交，修改后可再次下单', 'Order submitted. Edit the form to place another.')
+          : actions.stale
+            ? t('请先更新行情', 'Refresh market first')
+            : !account
+              ? t('钱包未连接', 'Connect wallet first')
+              : t(error, errors[error] ?? error)
   const balance = maxPay?.[pay] ?? 0n
   // Only the visual slider uses a number. Its scale is basis points, including 100%.
   const allocated = balance > 0n ? (result.gross[pay] * 10000n + balance / 2n) / balance : 0n
@@ -342,6 +356,7 @@ export function SwapForm({
               review={ticket}
               previewStage={previewStage}
               stale={stale}
+              onPlace={onPlace}
               onRetry={() => {
                 if (ticket.status === 'error') setTicket({ ...ticket, status: 'loading' })
               }}

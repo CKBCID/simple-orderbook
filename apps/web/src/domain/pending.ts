@@ -1,8 +1,9 @@
-import type { TxReceipt } from '../adapters/OrderbookAdapter'
+import type { TxReceipt, TxStatus } from '../adapters/OrderbookAdapter'
 import {
   outPointKey,
   type CancelRequest,
   type OrderRequest,
+  type OutPoint,
   type PendingOrder,
   type Snapshot,
 } from './market'
@@ -27,14 +28,23 @@ export function findOrderOutput(snapshot: Snapshot, receipt: TxReceipt) {
   )
 }
 
+function liveBroadcast(snapshot: Snapshot, broadcast: Broadcast) {
+  const { request, receipt } = broadcast
+  return (
+    request.address === snapshot.account?.address &&
+    request.marketId === snapshot.market.id &&
+    receipt.status !== 'committed' &&
+    receipt.status !== 'rejected'
+  )
+}
+
 // Never feed pending outputs to depth, funding, matching or cancellation.
 export function pendingOrder(snapshot: Snapshot, broadcast: Broadcast): PendingOrder | undefined {
   const { request, receipt, submittedAt } = broadcast
   const { status, orderCapacity, orderOutPoint } = receipt
   if (
     !('pay' in request) ||
-    request.address !== snapshot.account?.address ||
-    request.marketId !== snapshot.market.id ||
+    !liveBroadcast(snapshot, broadcast) ||
     !orderOutPoint ||
     orderCapacity === undefined ||
     status === 'committed' ||
@@ -59,4 +69,19 @@ export function pendingOrder(snapshot: Snapshot, broadcast: Broadcast): PendingO
         : baseForQuote(amount, price, false, tokenFor(snapshot.market.quoteTypeHash).decimals),
     residualSeq: 0n,
   }
+}
+
+export function pendingCancel(
+  snapshot: Snapshot,
+  broadcast: Broadcast,
+): { outPoint: OutPoint; status: Exclude<TxStatus, 'committed' | 'rejected'> } | undefined {
+  const { request, receipt } = broadcast
+  if ('pay' in request || !liveBroadcast(snapshot, broadcast)) return
+  const live = snapshot.account?.orders.some(
+    (cell) =>
+      outPointKey(cell.outPoint) === outPointKey(request.outPoint) ||
+      (cell.originOutPoint && outPointKey(cell.originOutPoint) === outPointKey(request.outPoint)),
+  )
+  if (!live || receipt.status === 'committed' || receipt.status === 'rejected') return
+  return { outPoint: request.outPoint, status: receipt.status }
 }

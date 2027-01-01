@@ -157,6 +157,7 @@ function chain(states: unknown[] = [state], pages: unknown[][] = [[]]) {
 const read = (options: Parameters<typeof createTestnetAdapter>[0] = {}) =>
   createTestnetAdapter(options).read(new AbortController().signal)
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -326,7 +327,10 @@ describe('CKB testnet order book', () => {
     expect(calls.filter((method) => method === 'get_cells')).toHaveLength(2)
     await expect(read({ processTypeHash: txHash })).rejects.toMatchObject({ reason: 'no-state' })
     tip.block_number = '0x1666909'
-    await expect(read({ processTypeHash: instance })).rejects.toThrow(/indexed block/i)
+    vi.useFakeTimers()
+    const failure = expect(read({ processTypeHash: instance })).rejects.toThrow(/indexed block/i)
+    await vi.advanceTimersByTimeAsync(1250)
+    await failure
   })
 
   it('requires exactly one matching live code outpoint across pages', async () => {
@@ -471,10 +475,48 @@ describe('CKB testnet order book', () => {
   it('rejects incomplete indexer responses and Cells ahead of the indexed block', async () => {
     const future = order(ask, 0)
     future.block_number = '0x41'
-    chain([state], [[future]])
-    await expect(read()).rejects.toThrow(/indexed block/i)
+    const { calls } = chain([state], [[future]])
+    vi.useFakeTimers()
+    const failure = expect(read()).rejects.toThrow(/indexed block/i)
+    await vi.advanceTimersByTimeAsync(1250)
+    await failure
+    expect(calls.filter((method) => method === 'get_indexer_tip')).toHaveLength(12)
     chain([state], [[{ ...order(ask, 0), output_data: undefined }]])
     await expect(read()).rejects.toThrow(/cell data/i)
+  })
+
+  it('retries a snapshot when a Cell is briefly ahead of the indexed tip', async () => {
+    vi.useFakeTimers()
+    const live = order(ask, 0)
+    const future = { ...live, block_number: '0x41' }
+    const pages = [[future]]
+    const { results, tip } = chain([state], pages)
+    let reads = 0
+    results.get_indexer_tip = () => {
+      reads += 1
+      if (reads > 2) pages[0] = [live]
+      return tip
+    }
+    const pending = read()
+    await vi.advanceTimersByTimeAsync(249)
+    expect(reads).toBe(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect((await pending).book.asks[0].cells).toHaveLength(1)
+    expect(reads).toBe(4)
+  })
+
+  it('aborts during a moving-tip delay without reading another page', async () => {
+    vi.useFakeTimers()
+    const { tip, results } = chain()
+    let reads = 0
+    results.get_indexer_tip = () => ({ ...tip, block_number: '0x' + (++reads + 64).toString(16) })
+    const controller = new AbortController()
+    const pending = createTestnetAdapter({}).read(controller.signal)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(reads).toBe(2)
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('propagates JSON-RPC failures, wrong response IDs and in-flight cancellation', async () => {
@@ -533,20 +575,30 @@ describe('CKB testnet order book', () => {
   })
 
   it('retries a moving tip and refuses mixed snapshots or a stuck pagination cursor', async () => {
+    vi.useFakeTimers()
     const { tip, results, calls } = chain()
     let i = 0
     results.get_indexer_tip = () => (i++ === 0 ? { ...tip, block_hash: hash('ab') } : tip)
-    expect((await read()).tip).toBe(64n)
+    const pending = read()
+    await vi.advanceTimersByTimeAsync(250)
+    expect((await pending).tip).toBe(64n)
     expect(calls.filter((method) => method === 'get_indexer_tip')).toHaveLength(4)
     results.get_indexer_tip = () => ({ ...tip, block_number: '0x' + (++i + 64).toString(16) })
-    await expect(read()).rejects.toThrow()
-    await expect(read({ quoteTypeHash: hash('ee') })).rejects.toThrow(/indexer moved/i)
+    for (const options of [{}, { quoteTypeHash: hash('ee') }]) {
+      i = 0
+      const failure = expect(read(options)).rejects.toThrow(/indexer moved/i)
+      await vi.advanceTimersByTimeAsync(1250)
+      await failure
+      expect(i).toBe(12)
+    }
     i = 0
     results.get_indexer_tip = () => (i++ === 0 ? { ...tip, block_number: '0x7' } : tip)
-    await expect(read({ quoteTypeHash: hash('ee') })).rejects.toMatchObject({
+    const missing = expect(read({ quoteTypeHash: hash('ee') })).rejects.toMatchObject({
       reason: 'no-pair',
       tip: 64n,
     })
+    await vi.advanceTimersByTimeAsync(250)
+    await missing
     const repeated = chain()
     repeated.results.wallet = { objects: [order(ask, 0)], last_cursor: '0x01' }
     await expect(read({ watchAddress: address })).rejects.toThrow(/cursor/i)

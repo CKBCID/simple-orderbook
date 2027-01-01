@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { createMockAdapter } from '../adapters/mock'
 import { orderProgress, type Snapshot } from '../domain/market'
-import { pendingOrder, type Broadcast } from '../domain/pending'
+import { pendingCancel, pendingOrder, type Broadcast } from '../domain/pending'
 import { priorityBlock } from '../domain/market'
 import { CellDetails, TradeDetails } from './OrderCards'
 import { TradeHistory, type RecordsView } from './TradeHistory'
@@ -118,6 +118,35 @@ describe('provisional outputs', () => {
     account.orders = [residual]
     expect(priorityBlock(residual)).toBe(42n)
     expect(pendingOrder(data, broadcast)).toBeUndefined()
+  })
+
+  it('marks a live order as pending cancellation until the refund confirms', async () => {
+    const { data, account } = await setup()
+    const cell = account.orders[0]
+    const broadcast: Broadcast = {
+      pair: 'CKB / DOSOPEOPLE',
+      submittedAt: '2026-04-05T06:07:08.000Z',
+      receipt: { status: 'pending', txHash: '0x' + 'c2'.repeat(32) },
+      request: {
+        address: account.address,
+        marketId: data.market.id,
+        outPoint: cell.outPoint,
+        route: 'timeout_burn',
+      },
+    }
+    const pending = pendingCancel(data, broadcast)
+    expect(pending).toEqual({ outPoint: cell.outPoint, status: 'pending' })
+    const html = ledger({ ...data, account: { ...account, pendingCancel: pending } }, 'orders')
+    expect(html).toContain('待确认')
+    expect(html).toContain('撤单已提交')
+    expect(html.match(/class="cancel"/g)?.length ?? 0).toBe(account.orders.length - 1)
+    expect(pendingCancel(data, { ...broadcast, receipt: { ...broadcast.receipt, status: 'committed' } })).toBeUndefined()
+    expect(
+      pendingCancel(
+        { ...data, account: { ...account, orders: [] } },
+        broadcast,
+      ),
+    ).toBeUndefined()
   })
 })
 

@@ -16,6 +16,11 @@ const feeRates = createFeeRateCache(owner.value)
 const clients = [{ name: 'CKB Testnet', client: owner.value }]
 if (import.meta.hot) import.meta.hot.dispose(() => void owner.dispose())
 
+function permanentWalletError(error: unknown) {
+  const message = error instanceof Error ? error.message : ''
+  return /unsupported|Wrong testnet|data2/i.test(message)
+}
+
 function ConnectedApp({ onLanguageChange }: { onLanguageChange: (language: Language) => void }) {
   const selectedSigner = ccc.useSigner()
   const [disconnecting, setDisconnecting] = useState(false)
@@ -26,6 +31,7 @@ function ConnectedApp({ onLanguageChange }: { onLanguageChange: (language: Langu
   }, [selectedSigner])
   const { open, disconnect } = ccc.useCcc()
   const [stage, setStage] = useState<Stage>('address')
+  const [walletEpoch, setWalletEpoch] = useState(0)
   const [connection, setConnection] = useState<{
     signer: ccc.Signer
     wallet?: TradingWallet
@@ -33,36 +39,59 @@ function ConnectedApp({ onLanguageChange }: { onLanguageChange: (language: Langu
   }>()
   useLayoutEffect(() => {
     let active = true
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
     setConnection(undefined)
     if (signer) {
-      createTradingWallet(
-        signer,
-        () => active,
-        feeRates,
-        (step) => {
-          if (active) setStage(step)
-        },
-      ).then(
-        (wallet) => {
-          if (active) {
-            setWatchAddress(undefined)
-            setConnection({ signer, wallet })
+      const connect = async (attempt: number) => {
+        try {
+          const connected = await signer.isConnected()
+          if (!active) return
+          if (!connected) throw new Error('Wallet is locked or unavailable')
+          const wallet = await createTradingWallet(
+            signer,
+            () => active,
+            feeRates,
+            (step) => {
+              if (active) setStage(step)
+            },
+          )
+          if (!active) return
+          setWatchAddress(undefined)
+          setConnection({ signer, wallet })
+        } catch (error: unknown) {
+          if (!active) return
+          if (!permanentWalletError(error) && attempt < 8) {
+            retryTimer = setTimeout(() => void connect(attempt + 1), 400 * (attempt + 1))
+            return
           }
-        },
-        (error: unknown) => {
-          if (active)
-            setConnection({
-              signer,
-              failReason: error instanceof Error ? error.message : undefined,
-            })
-        },
-      )
+          setConnection({
+            signer,
+            failReason: error instanceof Error ? error.message : undefined,
+          })
+        }
+      }
+      void connect(0)
     }
     return () => {
       active = false
+      if (retryTimer) clearTimeout(retryTimer)
     }
-  }, [signer])
+  }, [signer, walletEpoch])
   const wallet = connection?.signer === signer ? connection?.wallet : undefined
+  const connecting = !!signer && connection?.signer !== signer
+  useEffect(() => {
+    if (!signer || wallet || connecting) return
+    const retry = () => {
+      if (document.visibilityState === 'hidden') return
+      setWalletEpoch((n) => n + 1)
+    }
+    window.addEventListener('focus', retry)
+    document.addEventListener('visibilitychange', retry)
+    return () => {
+      window.removeEventListener('focus', retry)
+      document.removeEventListener('visibilitychange', retry)
+    }
+  }, [signer, wallet, connecting])
   const adapter = useMemo(
     () => createTestnetAdapterFromEnv({ ...env, VITE_WATCH_ADDRESS: watchAddress }, wallet),
     [wallet, watchAddress],
@@ -77,7 +106,7 @@ function ConnectedApp({ onLanguageChange }: { onLanguageChange: (language: Langu
         },
         stage,
         connected: !!wallet,
-        connecting: !!signer && connection?.signer !== signer,
+        connecting,
         failed: !!signer && connection?.signer === signer && !wallet,
         failReason: connection?.signer === signer ? connection?.failReason : undefined,
       }}
