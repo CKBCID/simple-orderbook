@@ -44,7 +44,9 @@ function ConnectedApp({ onLanguageChange }: { onLanguageChange: (language: Langu
     if (signer) {
       const connect = async (attempt: number) => {
         try {
-          if (!(await signer.isConnected())) throw new Error('Wallet is locked or unavailable')
+          const connected = await signer.isConnected()
+          if (!active) return
+          if (!connected) throw new Error('Wallet is locked or unavailable')
           const wallet = await createTradingWallet(
             signer,
             () => active,
@@ -83,11 +85,9 @@ function ConnectedApp({ onLanguageChange }: { onLanguageChange: (language: Langu
       if (document.visibilityState === 'hidden') return
       setWalletEpoch((n) => n + 1)
     }
-    const timer = window.setInterval(retry, 2000)
     window.addEventListener('focus', retry)
     document.addEventListener('visibilitychange', retry)
     return () => {
-      window.clearInterval(timer)
       window.removeEventListener('focus', retry)
       document.removeEventListener('visibilitychange', retry)
     }

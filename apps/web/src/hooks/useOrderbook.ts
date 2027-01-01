@@ -21,9 +21,12 @@ import type { Notify } from './useMessages'
 import { logTransaction } from '../adapters/transactionLog'
 import { findOrderOutput, pendingCancel, pendingOrder, type Broadcast } from '../domain/pending'
 import { tokenFor } from '../domain/tokens'
-import { abortedRead, transientReadError, waitForRetry } from './readRetry'
+import { abortedRead, transientReadError } from './readRetry'
+import { waitForRetry } from '../waitForRetry'
 
 interface Session {
+  recoveries: number
+  retryTimer?: number
   adapter: OrderbookAdapter
   read?: AbortController
 }
@@ -223,6 +226,7 @@ export function useOrderbook(adapter: OrderbookAdapter, notify: Notify) {
     async (cached?: Snapshot, ordersOnly = false, silent = false) => {
       const active = session.current
       if (!active || active.adapter !== adapter) return
+      window.clearTimeout(active.retryTimer)
       active.read?.abort()
       const controller = new AbortController()
       active.read = controller
@@ -239,6 +243,7 @@ export function useOrderbook(adapter: OrderbookAdapter, notify: Notify) {
             if (cached && adapter.readWallet) {
               const initial = await adapter.readWallet(cached, signal, progress)
               if (signal.aborted) return
+              active.recoveries = 0
               setLoaded({ adapter, snapshot: initial })
               setReadError(undefined)
               if (initial.account?.ordersStatus !== 'loading') return
@@ -247,6 +252,7 @@ export function useOrderbook(adapter: OrderbookAdapter, notify: Notify) {
             const tracked = adapter.walletAddress && outstanding.current.get(adapter.walletAddress)
             const next = await adapter.read(signal, progress)
             if (signal.aborted) return
+            active.recoveries = 0
             setLoaded({ adapter, snapshot: next })
             setReadError(undefined)
             if (tracked && next.account?.address === tracked.request.address) {
@@ -284,18 +290,14 @@ export function useOrderbook(adapter: OrderbookAdapter, notify: Notify) {
           // A balance failure must not restore the previous wallet or replace
           // a working public book with the initial network screen.
           if (cached) setLoaded({ adapter, snapshot: cached })
-          else
-            setLoaded((previous) => {
-              // Keep the last visible book when a pair switch or poll fails.
-              // Clearing it turns a transient RPC miss into a full-page error.
-              return previous
-            })
+          else setLoaded((previous) => (previous?.adapter === adapter ? previous : undefined))
           setReadError(error instanceof Error ? error : new Error('Read failed'))
-          if (transientReadError(error)) {
-            window.setTimeout(() => {
-              const current = session.current
-              if (current?.adapter === adapter && !current.read) void refresh()
-            }, 1200)
+          if (transientReadError(error) && active.recoveries < 2) {
+            const delay = 1200 * 2 ** active.recoveries
+            active.recoveries++
+            active.retryTimer = window.setTimeout(() => {
+              if (session.current === active && !active.read) void refresh(undefined, false, silent)
+            }, delay)
           }
         }
       } finally {
@@ -312,7 +314,7 @@ export function useOrderbook(adapter: OrderbookAdapter, notify: Notify) {
     const previous = latest()
     const detached = lastAdapter.current.walletAddress && !adapter.walletAddress
     lastAdapter.current = adapter
-    const active: Session = { adapter }
+    const active: Session = { adapter, recoveries: 0 }
     session.current = active
     setReadStage(undefined)
     setReadError(undefined)
@@ -338,6 +340,7 @@ export function useOrderbook(adapter: OrderbookAdapter, notify: Notify) {
     }
     return () => {
       session.current = null
+      window.clearTimeout(active.retryTimer)
       active.read?.abort()
       unsubscribe?.()
     }
@@ -413,7 +416,10 @@ export function useOrderbook(adapter: OrderbookAdapter, notify: Notify) {
     readError,
     unresolved: !!broadcast,
     confirmation: broadcast?.receipt.status,
-    refresh: () => refresh(),
+    refresh: () => {
+      if (session.current?.adapter === adapter) session.current.recoveries = 0
+      return refresh()
+    },
     retryRecords(view: 'orders' | 'history') {
       if (view === 'history') return retryHistory()
       if (!current?.account) return

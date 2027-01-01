@@ -1,3 +1,4 @@
+import { waitForRetry } from '../waitForRetry'
 import { bytesToHex, hashTypeName, parseHashType, TYPE_ID_CODE_HASH } from '@ckb-cid/intention'
 import { bech32m } from '@scure/base'
 import {
@@ -316,8 +317,10 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
     )
       return read(signal, report)
     const watch = watchLock(wallet.address)
-    const rpc = ckbRpc(url, AbortSignal.any([signal, AbortSignal.timeout(30000)]))
+    const readSignal = AbortSignal.any([signal, AbortSignal.timeout(30000)])
+    const rpc = ckbRpc(url, readSignal)
     for (let attempt = 0; attempt < 6; attempt++) {
+      if (attempt > 0) await waitForRetry(250, readSignal)
       report?.('balance')
       const start = await rpc.call<Tip>('get_indexer_tip')
       const cells = await rpc.cells(watch, 'exact')
@@ -364,7 +367,8 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
     } catch {
       throw new TestnetSetupError('config')
     }
-    const rpc = ckbRpc(url, AbortSignal.any([signal, AbortSignal.timeout(30000)]))
+    const readSignal = AbortSignal.any([signal, AbortSignal.timeout(30000)])
+    const rpc = ckbRpc(url, readSignal)
     const connection = connectionPages.get(signal)
     connectionPages.delete(signal)
     report?.('network')
@@ -373,6 +377,7 @@ export function createTestnetAdapter(options: Options = {}): OrderbookAdapter {
     // get_cells is a live index, not a snapshot. Check the hash as well as the
     // height to catch a reorg, and discard all pages before retrying.
     for (let attempt = 0; attempt < 6; attempt++) {
+      if (attempt > 0) await waitForRetry(250, readSignal)
       report?.('market')
       const start = await rpc.call<Tip>('get_indexer_tip')
       const tip = quantity(start.block_number)

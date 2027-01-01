@@ -29,6 +29,17 @@ const errors: Record<string, string> = {
   金额超出可计算范围: 'Amount exceeds the supported range',
 }
 
+export function useSwapSubmission(draft: Draft, place: OrderActions['onPlace']) {
+  const [submitted, setSubmitted] = useState(false)
+  // Includes edits made by picking a price in the order book.
+  useEffect(() => setSubmitted(false), [draft])
+  const onPlace: OrderActions['onPlace'] = async (order, progress) => {
+    await place(order, progress)
+    setSubmitted(true)
+  }
+  return { submitted, onPlace }
+}
+
 export function SwapForm({
   snapshot,
   draft,
@@ -48,7 +59,7 @@ export function SwapForm({
   const best = bestPrice(book, pay)
   const [previewStage, setPreviewStage] = useState<Stage>('rate')
   const [ticket, setTicket] = useState<Ticket | null>(null)
-  const [placed, setPlaced] = useState<Draft>()
+  const { submitted, onPlace } = useSwapSubmission(draft, actions.onPlace)
   const front = useRef<HTMLFormElement>(null)
   const receipt = useRef<HTMLDivElement>(null)
   const pendingFocus = useRef<HTMLButtonElement | null>(null)
@@ -56,20 +67,13 @@ export function SwapForm({
   const previewing = phase === 'opening' || phase === 'review'
   const result = estimate(draft, maxPay, feePermille, places.xUDT)
   const { receive, fields, error } = result
-  const unchanged =
-    !!placed &&
-    placed.pay === draft.pay &&
-    placed.price === draft.price &&
-    placed.slippageBps === draft.slippageBps &&
-    placed.input.asset === draft.input.asset &&
-    placed.input.value === draft.input.value
   const blocked = refreshingMarket
     ? t('正在同步行情…', 'Syncing market…')
     : snapshot.readOnly
       ? t('测试网只读模式', 'Read-only testnet')
       : unresolved
         ? t('等待交易确认', 'Awaiting transaction confirmation')
-        : unchanged
+        : submitted
           ? t('挂单已提交，修改后可再次下单', 'Order submitted. Edit the form to place another.')
           : actions.stale
             ? t('请先更新行情', 'Refresh market first')
@@ -352,10 +356,7 @@ export function SwapForm({
               review={ticket}
               previewStage={previewStage}
               stale={stale}
-              onPlace={async (order, progress) => {
-                await actions.onPlace(order, progress)
-                setPlaced(draft)
-              }}
+              onPlace={onPlace}
               onRetry={() => {
                 if (ticket.status === 'error') setTicket({ ...ticket, status: 'loading' })
               }}
